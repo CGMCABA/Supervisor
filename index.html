@@ -8458,21 +8458,44 @@ function toObjects(rows, hIdx) {
 // ════════════════════════════════════════════
 //  CARGA DE DATOS
 // ════════════════════════════════════════════
+function parseOperativaCSV(text, source, requiredHeaders) {
+  const csv = text.replace(/^\uFEFF/, '');
+  if (!csv.trim()) throw new Error(`${source}: cuerpo CSV vacío`);
+
+  // Validar los campos antes de usar el parser permisivo compartido.
+  const field = /(?:[ \t]*"(?:[^"]|"")*"[ \t]*|[^",\r\n]*)(?:,|\r\n|\n|$)/y;
+  while (field.lastIndex < csv.length) {
+    if (!field.test(csv)) throw new Error(`${source}: CSV sintácticamente malformado`);
+  }
+
+  const rows = parseCSVRaw(csv);
+  const header = rows.slice(0, 40).findIndex(row => {
+    const names = new Set(row.map(normH));
+    return requiredHeaders.every(aliases => aliases.some(name => names.has(name)));
+  });
+  if (header < 0) throw new Error(`${source}: esquema CSV incorrecto`);
+  return toObjects(rows, header);
+}
+
 async function cargarDatos() {
   if (!rlGuard('cargarDatos', 10000)) return; // cooldown 10 s
   dqLastAttempt = Date.now();
   const ts = document.getElementById('an-ts');
   if (ts) ts.textContent = 'Cargando...';
-  showLoading();
+  if (!dqLastSuccess) showLoading();
 
-  const fetchCSV = async url => {
+  const fetchCSV = async (url, source) => {
     const ctrl = new AbortController();
     const tid = setTimeout(()=>ctrl.abort(), 20000);
+    let response;
     try {
-      const r = await fetch(url, {signal:ctrl.signal});
-      if (!r.ok) throw new Error(`HTTP ${r.status}`);
-      return await r.text();
+      response = await fetch(url, {signal:ctrl.signal});
+      if (response.ok) return await response.text();
+    } catch (error) {
+      const detail = error.name === 'AbortError' ? 'Timeout (>20s)' : 'Error de red o lectura';
+      throw new Error(`${source}: ${detail}`);
     } finally { clearTimeout(tid); }
+    throw new Error(`${source}: HTTP ${response.status}`);
   };
 
   const today = new Date();
@@ -8482,13 +8505,17 @@ async function cargarDatos() {
   const f1 = `${dd}/${mm}/${yyyy}`;
   const f2 = `${today.getDate()}/${today.getMonth()+1}/${yyyy}`;
 
+  let nextSucesos, nextCongestiones, nextSemaforos;
   try {
-    const [csvS, csvSm] = await Promise.all([fetchCSV(CSV_SUCESOS), fetchCSV(CSV_SEM)]);
+    const [csvS, csvSm] = await Promise.all([
+      fetchCSV(CSV_SUCESOS, 'Sucesos y Congestiones'),
+      fetchCSV(CSV_SEM, 'Semáforos'),
+    ]);
 
-    // SUCESOS
-    const rsS = parseCSVRaw(csvS);
-    const hiS = findHeader(rsS, ['ID','FECHA','HORA','CALLE','CRITICIDAD','SUBTIPO','TIPO']);
-    const obS = toObjects(rsS, hiS >= 0 ? hiS : 0);
+    const obS = parseOperativaCSV(csvS, 'Sucesos y Congestiones', [
+      ['FECHA NEC'], ['SUBTIPO'], ['ID', 'CALLE 1 PRINCIPAL', 'CALLE 1'],
+    ]);
+    const obSm = parseOperativaCSV(csvSm, 'Semáforos', [['CALLE 1'], ['TIPO DE FALLA']]);
 
     // Función común de mapeo para un registro
     const mapSuceso = r => ({
@@ -8525,7 +8552,7 @@ async function cargarDatos() {
     };
 
     // Sucesos normales — incluye CUCC no-congestión, excluye congestiones
-    allSucesos = obS
+    nextSucesos = obS
       .filter(r => {
         if (!baseFilter(r)) return false;
         if (norm(r['SUBTIPO']||'').includes('CONGESTION')) return false;
@@ -8534,7 +8561,7 @@ async function cargarDatos() {
       .map(mapSuceso);
 
     // Congestiones — solo subtipo CONGESTION, sin filtro CUCC
-    allCongestiones = obS
+    nextCongestiones = obS
       .filter(r => {
         if (!baseFilter(r)) return false;
         if (!norm(r['SUBTIPO']||'').includes('CONGESTION')) return false;
@@ -8543,10 +8570,7 @@ async function cargarDatos() {
       .map(mapSuceso);
 
     // SEMÁFOROS
-    const rsSm = parseCSVRaw(csvSm);
-    const hiSm = findHeader(rsSm, ['CALLE 1','CALLE 2','TIPO DE FALLA','CRITICIDAD','ESTADO','COBERTURA']);
-    const obSm = toObjects(rsSm, hiSm >= 0 ? hiSm : 0);
-    allSemaforos = obSm
+    nextSemaforos = obSm
       .filter(r => {
         if (!(r['CALLE 1']||'').trim()) return false;
         if (!(r['TIPO DE FALLA']||'').trim()) return false;
@@ -8567,29 +8591,31 @@ async function cargarDatos() {
         lat:null, lng:null,
       }));
 
-    const now = new Date().toLocaleTimeString('es-AR',{hour:'2-digit',minute:'2-digit'});
-    if (ts) ts.textContent = `${now} · ${allSucesos.length}S / ${allSemaforos.length}Sm / ${allCongestiones.length}C`;
-
-    triggerLivePulse();
-    updateFooter('op', 'ok'); updateFooterTs();
-    logActivity(`${allSucesos.length} sucesos · ${allSemaforos.length} semáforos`, 'monitor');
-    dqLastSuccess = Date.now();
-    dqDataError   = false;   // CSVs OK — limpiar error crítico
-    // dqAuxError no se toca acá — se maneja independientemente
-    renderDQ();
-
-    // Actualizar ambas vistas
-    updateOp();
-    renderAnalisis();
-
-
   } catch(e) {
     dqDataError  = true;
-    dqLastErrMsg = e.name === 'AbortError' ? 'Timeout (>20s)' : e.message;
-    console.error('[DQ] Error en datos principales:', dqLastErrMsg, e);
+    dqLastErrMsg = e.message;
+    console.error('[DQ] Error en datos principales:', dqLastErrMsg);
+    updateFooter('op', 'error');
     renderDQ();
     if (ts) uiSetIconLabel(ts, 'warning', dqLastErrMsg);
+    return;
   }
+
+  allSucesos = nextSucesos;
+  allCongestiones = nextCongestiones;
+  allSemaforos = nextSemaforos;
+  dqLastSuccess = Date.now();
+  dqDataError = false;
+  dqLastErrMsg = '';
+
+  const now = new Date(dqLastSuccess).toLocaleTimeString('es-AR',{hour:'2-digit',minute:'2-digit'});
+  if (ts) ts.textContent = `${now} · ${allSucesos.length}S / ${allSemaforos.length}Sm / ${allCongestiones.length}C`;
+  triggerLivePulse();
+  updateFooter('op', 'ok'); updateFooterTs();
+  logActivity(`${allSucesos.length} sucesos · ${allSemaforos.length} semáforos`, 'monitor');
+  renderDQ();
+  updateOp();
+  renderAnalisis();
 }
 
 function showLoading() {
