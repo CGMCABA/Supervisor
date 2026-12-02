@@ -6045,7 +6045,7 @@ body.theme-light #view-radar .sup285-zone-summary{background:rgba(62,101,134,.07
 <div id="view-planner" class="view" style="flex-direction:column">
   <div class="pl-head">
     <div><span class="pl-eyebrow">SUPERVISOR CABA / ORGANIZACIÓN DE SALA</span><h2>Planner Operativo <small>CONSULTA · 2.3</small></h2><p>Agenda programada y novedades del día, sin alterar los datos de origen.</p></div>
-    <div class="dc23-head-actions"><span class="dc23-readonly"><span aria-hidden="true">●</span> SOLO LECTURA</span><button class="pl-btn pl-refresh" onclick="plRefresh(true)"><svg class="ui-icon ui-icon--label" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#ui-refresh"/></svg>Actualizar fuentes</button></div>
+    <div class="dc23-head-actions"><span class="dc23-readonly"><span aria-hidden="true">●</span> SOLO LECTURA</span><button class="pl-btn pl-refresh" onclick="plRefresh(true)" title="Relee Obras y consulta las fuentes compartidas que aún no tienen una lectura válida"><svg class="ui-icon ui-icon--label" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#ui-refresh"/></svg>Actualizar Obras</button></div>
   </div>
   <div class="pl-controls">
     <label>Jornada <input type="date" id="pl-date" onchange="plRender()"></label>
@@ -6262,6 +6262,10 @@ body.theme-light #view-radar .sup285-zone-summary{background:rgba(62,101,134,.07
           <div class="hud-stat-row">
             <span class="hud-stat-label">No programados</span>
             <span class="hud-stat-val" id="hud-np" style="color:var(--red)">—</span>
+          </div>
+          <div class="hud-stat-row">
+            <span class="hud-stat-label">Sin clasificación</span>
+            <span class="hud-stat-val" id="hud-pnp-sd">—</span>
           </div>
           <div id="hud-pnp-bar" style="margin-top:5px;height:6px;background:rgba(255,255,255,0.06);border-radius:3px;overflow:hidden;display:flex">
             <div id="hud-p-bar"  style="height:100%;background:var(--blue);transition:width 0.5s"></div>
@@ -6888,6 +6892,8 @@ body.theme-light #view-radar .sup285-zone-summary{background:rgba(62,101,134,.07
       <option value="">Todos</option>
       <option value="NO">Pendientes</option>
       <option value="SI">Resueltas</option>
+      <option value="cerrada">Cerradas</option>
+      <option value="indeterminada">Sin confirmar</option>
     </select>
     <div class="col-filter-sep"></div>
     <label>Comunicado</label>
@@ -7102,25 +7108,42 @@ let geoCache = Object.create(null), isGeocoding = false;
 let geoCacheDirty = false;
 const GEO_CACHE_MAX = 2000;     // máximo de entradas — reducido para limitar exposición
 const GEO_CACHE_TTL = 30 * 24 * 60 * 60 * 1000; // 30 días en ms
+const GEO_LEGACY_GRACE = 7 * 24 * 60 * 60 * 1000;
 const geoSettled = new Map(), geoPending = new Map();
 const GEO_MISSING_TTL = 30 * 60 * 1000, GEO_RETRY_TTL = 60000, GEO_PENDING_MAX = 64;
+function geoStampIsFresh(stamp, now) {
+  return Number.isFinite(stamp) && stamp<=now && now-stamp<GEO_CACHE_TTL;
+}
 try {
   const raw = JSON.parse(localStorage.getItem('sup_geo_v2') || '{}');
-  if (raw?.__ts && (Date.now() - raw.__ts) < GEO_CACHE_TTL) {
-    const valid = Object.entries(raw).filter(([, c]) => c && Number.isFinite(c.lat) && Number.isFinite(c.lng));
-    for (const [key, coords] of valid.slice(-GEO_CACHE_MAX)) geoCache[key] = coords;
-    if (valid.length !== Object.keys(raw).length - 1) {
-      localStorage.setItem('sup_geo_v2', JSON.stringify({ ...geoCache, __ts: raw.__ts }));
-    }
-  } else {
-    localStorage.removeItem('sup_geo_v2'); // caché vencido — limpiar
+  const now = Date.now();
+  const legacyStamp = geoStampIsFresh(raw?.__ts,now) ? Math.min(raw.__ts,now-GEO_CACHE_TTL+GEO_LEGACY_GRACE) : null;
+  const entries = Object.entries(raw||{}).filter(([key])=>key!=='__ts');
+  const valid = [];
+  for (const [key, coords] of entries) {
+    if (!coords || !Number.isFinite(coords.lat) || !Number.isFinite(coords.lng)) continue;
+    const storedAt = coords.storedAt ?? legacyStamp;
+    if (geoStampIsFresh(storedAt,now)) valid.push([key,{...coords,storedAt}]);
   }
+  for (const [key,coords] of valid.sort((a,b)=>a[1].storedAt-b[1].storedAt).slice(-GEO_CACHE_MAX)) geoCache[key]=coords;
+  geoCacheDirty = legacyStamp!==null || Object.keys(geoCache).length!==entries.length || Object.hasOwn(raw||{},'__ts');
+  saveGeo();
 } catch(e) { /* El caché en memoria sigue disponible si el almacenamiento falla. */ }
 
+function geoCacheEntry(key, now=Date.now()) {
+  const entry = geoCache[key];
+  if (!entry || geoStampIsFresh(entry.storedAt,now)) return entry;
+  delete geoCache[key];
+  geoCacheDirty=true;
+  return null;
+}
+
 function saveGeo() {
+  const now=Date.now();
+  for (const key of Object.keys(geoCache)) geoCacheEntry(key,now);
   if(!geoCacheDirty)return;
   try {
-    localStorage.setItem('sup_geo_v2', JSON.stringify({ ...geoCache, __ts: Date.now() }));
+    localStorage.setItem('sup_geo_v2', JSON.stringify(geoCache));
     geoCacheDirty=false;
   } catch(e) {}
 }
@@ -8474,6 +8497,32 @@ function parseOperativaCSV(text, source, requiredHeaders) {
     return requiredHeaders.every(aliases => aliases.some(name => names.has(name)));
   });
   if (header < 0) throw new Error(`${source}: esquema CSV incorrecto`);
+
+  // Un blanco delimitado es un dato vacío; una columna ausente es una fila truncada.
+  const names = rows[header].map(normH);
+  const relevant = new Set([...requiredHeaders.flat(),
+    'ID','FECHA','FECHA NEC','DIA','INICIO','FIN','PRORROGA','ESTADO','ESTADO SUCESO',
+    'FINALIZO SUCESO','RESUELTO','P NP','P/NP','CRITICIDAD','TIPO OP','SUBTIPO','TIPO DE FALLA',
+    'CALLE','CALLE 1','CALLE 1 PRINCIPAL','CALLE 2','CALLE 2 INTERSECCION','CALLE 3','ENTRECALLE 1','ENTRECALLE 2',
+    'ALTURA','EXP','EXPEDIENTE','LATITUDE','COLONGITUDE','BASE ASIGNADA','COBERTURA AGENTES',
+    'HORA','INICIO SUCESO','GEOLOCALIZACION','RESO','MOTIVO','EMPRESA','COMUNA','ZONAS SL',
+    'TENOR','EMERGENCIA','ENVIA AG','PUNTO FIJO POLICIA/PNA/GNA','PUNTO FIJO POLICIA','DESCRIPCION SUCESO',
+    'HORA DE INGRESO','HORA DE DERIVACION','AREA ASIGNADA','COMUNICADO','RECONSULTA ESTADO','TIPO DE TRABAJO',
+    'PARTICULAR','TAXI','BICI','MOTO','PEATON','PESADOS','COLECTIVO','LINEA 1','LINEA 2',
+  ]);
+  const first = new Map();
+  const duplicates = [];
+  names.forEach((name,i)=>{
+    if (!name||!relevant.has(name)) return;
+    if (first.has(name)) duplicates.push([first.get(name),i]);
+    else first.set(name,i);
+  });
+  for (const row of rows.slice(header+1)) {
+    if (row.length<names.length) throw new Error(`${source}: fila CSV estructuralmente incompleta`);
+    if (duplicates.some(([a,b])=>row[a]!==row[b])) {
+      throw new Error(`${source}: columnas CSV duplicadas con valores contradictorios`);
+    }
+  }
   return toObjects(rows, header);
 }
 
@@ -8512,6 +8561,17 @@ function parseOperationalDate(value) {
   return Number.isFinite(+instant) ? buenosAiresCivil(instant) : null;
 }
 
+function operationalDateKey(value) {
+  const date = parseOperationalDate(value);
+  return date ? civilDay(date) : '';
+}
+
+function operationalReadLabel(timestamp) {
+  return new Date(timestamp).toLocaleString('es-AR',{
+    timeZone:'America/Argentina/Buenos_Aires',day:'2-digit',month:'2-digit',year:'numeric',hour:'2-digit',minute:'2-digit',hourCycle:'h23',
+  })+' CABA';
+}
+
 const radarAuxReads = { Obras:{}, 'Grúas':{}, Solicitudes:{} };
 async function readRadarAuxCSV(url, name, requiredHeaders) {
   const ctrl = new AbortController();
@@ -8522,6 +8582,15 @@ async function readRadarAuxCSV(url, name, requiredHeaders) {
     return parseOperativaCSV(await response.text(),name,requiredHeaders);
   } finally { clearTimeout(timer); }
 }
+let obrasCSVEnCurso = null;
+function readObrasCSV() {
+  if (!obrasCSVEnCurso) {
+    obrasCSVEnCurso = readRadarAuxCSV(CSV_OBRAS,'Obras',[['CALLE'],['INICIO'],['FIN','PRORROGA']])
+      .finally(()=>{obrasCSVEnCurso=null;});
+  }
+  return obrasCSVEnCurso;
+}
+let obrasParaConflictos = null;
 let radarPreviousSucesos = [];
 let operativaLoadPromise = null;
 function cargarDatos() {
@@ -8712,14 +8781,27 @@ function setFiltro(f, btn) {
     if (anMap) removeTTFlowLayer(anMap);
   }
 }
+function clasificarPNP(registro) {
+  if (norm(registro.subtipo||'').includes('CONGESTION')) return 'np';
+  const valor = normH(registro.pnp||'');
+  if (['P','PROG','PROG.','PROGRAMADO','PROGRAMADA'].includes(valor)) return 'p';
+  if (['NP','N','NO P','NO PROG','NO PROG.','NO PROGRAMADO','NO PROGRAMADA'].includes(valor)) return 'np';
+  return 'sd';
+}
+
+function contarPNP(registros) {
+  const totales = {p:0,np:0,sd:0};
+  for (const registro of registros) totales[clasificarPNP(registro)]++;
+  return totales;
+}
+
 function filtrados() {
   const s = allSucesos;
   if (filtroActivo==='alta')      return s.filter(x=>x.criticidad==='ALTA');
   if (filtroActivo==='media')     return s.filter(x=>x.criticidad==='MEDIA');
   if (filtroActivo==='baja')      return s.filter(x=>x.criticidad==='BAJA');
-  if (filtroActivo==='p')         return s.filter(x=>{const v=norm(x.pnp||'');return (v==='P'||v.includes('PROG'))&&v!=='';});
-  // NP incluye sucesos NP + todas las congestiones de planilla (siempre NP)
-  if (filtroActivo==='np')        return [...s.filter(x=>{const v=norm(x.pnp||'');return v==='NP'||v==='N'||v.startsWith('NO P');}), ...allCongestiones];
+  if (filtroActivo==='p')         return s.filter(x=>clasificarPNP(x)==='p');
+  if (filtroActivo==='np')        return [...s.filter(x=>clasificarPNP(x)==='np'), ...allCongestiones];
   // Todos y Congestión muestran lo mismo — solo difieren en la capa TomTom del mapa
   return [...s, ...allCongestiones];
 }
@@ -8739,7 +8821,7 @@ function renderAnalisis() {
 function renderKPIs(suc,sem) {
   const alta = suc.filter(s=>s.criticidad==='ALTA').length;
   const total = suc.length;
-  const np = suc.filter(s=>{const v=norm(s.pnp||'');return v==='NP'||v==='N'||v.startsWith('NO P');}).length;
+  const {np,sd} = contarPNP(suc);
   const semTot = sem.length;
   const semSC = sem.filter(s=>s.coberturaAgentes==='NO'||s.coberturaAgentes==='N').length;
   const semAp = sem.filter(s=>s.tipoFalla.includes('APAGADO')).length;
@@ -8751,7 +8833,7 @@ function renderKPIs(suc,sem) {
   animateKPI('kpi-alta', alta);
   setTxt('kpi-alta-s', alta>0?`${Math.round(alta/Math.max(total,1)*100)}% del total`:'Sin críticos');
   animateKPI('kpi-suc', total);
-  setTxt('kpi-suc-s', `${np} no programados`);
+  setTxt('kpi-suc-s', `${np} no programados${sd?` · ${sd} sin clasificación`:''}`);
   animateKPI('kpi-sem', semTot);
   setTxt('kpi-sem-s', `${semSC} sin cobertura`);
   animateKPI('kpi-apa', semAp);
@@ -8824,7 +8906,7 @@ function renderFallas(sem) {
 }
 
 function renderBases(suc,sem) {
-  const bases={};
+  const bases=Object.create(null);
   suc.forEach(s=>{if(!s.baseAsignada)return; if(!bases[s.baseAsignada])bases[s.baseAsignada]={s:0,sm:0}; bases[s.baseAsignada].s++;});
   sem.forEach(s=>{if(!s.baseAsignada)return; if(!bases[s.baseAsignada])bases[s.baseAsignada]={s:0,sm:0}; bases[s.baseAsignada].sm++;});
   const sorted=Object.entries(bases).map(([k,v])=>({n:k,t:v.s+v.sm,s:v.s,sm:v.sm})).sort((a,b)=>b.t-a.t).slice(0,8);
@@ -8834,7 +8916,7 @@ function renderBases(suc,sem) {
   el.innerHTML=sorted.map(b=>`
     <div style="margin-bottom:7px">
       <div style="display:flex;justify-content:space-between;margin-bottom:3px">
-        <span style="font-size:10px;color:var(--text2)">${b.n}</span>
+        <span style="font-size:10px;color:var(--text2)">${opEsc(b.n)}</span>
         <span style="font-family:var(--mono);font-size:10px;color:var(--text3)">${b.s}S · ${b.sm}Sm</span>
       </div>
       <div style="background:var(--bg2);border-radius:3px;height:6px;display:flex;overflow:hidden">
@@ -8849,7 +8931,7 @@ function renderBases(suc,sem) {
 }
 
 function renderTipos(suc) {
-  const counts={};
+  const counts=Object.create(null);
   suc.forEach(s=>{const t=s.tipoOp||s.subtipo||'SIN TIPO'; if(t) counts[t]=(counts[t]||0)+1;});
   const sorted=Object.entries(counts).sort((a,b)=>b[1]-a[1]).slice(0,7);
   const lbl=document.getElementById('lbl-tipos'); if(lbl) lbl.textContent=suc.length;
@@ -8858,7 +8940,7 @@ function renderTipos(suc) {
   const max=sorted[0][1];
   el.innerHTML=sorted.map(([k,v])=>`
     <div class="an-bar-row">
-      <span class="an-bar-label" title="${k}">${shortLbl(k,13)}</span>
+      <span class="an-bar-label" title="${opEsc(k)}">${opEsc(shortLbl(k,13))}</span>
       <div class="an-bar-track"><div class="an-bar-fill" style="width:${v/max*100}%;background:var(--amber)"></div></div>
       <span class="an-bar-n">${v}</span>
     </div>`).join('');
@@ -8887,27 +8969,19 @@ function renderInvol(suc) {
 }
 
 function renderPNP(suc) {
-  let p=0,np=0,sd=0;
-  suc.forEach(s=>{
-    const v=norm(s.pnp||'');
-    if(v==='P'||v.includes('PROG')) p++;
-    else if(v==='NP'||v.includes('NO P')) np++;
-    else sd++;
-  });
-  const vals=[p,np,sd].filter((_,i)=>[p,np,sd][i]>0);
-  const labs=['Prog.','No Prog.','S/D'].filter((_,i)=>[p,np,sd][i]>0);
-  const colors=['#38bdf8','#ef4444','#444'];
-  drawDonut('chart-pnp',vals,colors.slice(0,vals.length));
+  const {p,np,sd} = contarPNP(suc);
+  const series = [['Prog.',p,'#38bdf8'],['No Prog.',np,'#ef4444'],['S/D',sd,'#444']].filter(([,count])=>count>0);
+  drawDonut('chart-pnp',series.map(([,count])=>count),series.map(([,,color])=>color));
   const leg=document.getElementById('legend-pnp'); if(!leg) return;
-  leg.innerHTML=labs.map((l,i)=>`
+  leg.innerHTML=series.map(([label,count,color])=>`
     <div class="an-legend-item">
-      <span class="an-legend-dot" style="background:${colors[i]}"></span>
-      <span>${l}: <b>${vals[i]}</b></span>
+      <span class="an-legend-dot" style="background:${color}"></span>
+      <span>${label}: <b>${count}</b></span>
     </div>`).join('');
 }
 
 function renderComunas(sem) {
-  const counts={};
+  const counts=Object.create(null);
   sem.forEach(s=>{const c=s.comuna||'S/D'; counts[c]=(counts[c]||0)+1;});
   const sorted=Object.entries(counts).sort((a,b)=>b[1]-a[1]).slice(0,8);
   const lbl=document.getElementById('lbl-comunas'); if(lbl) lbl.textContent=sem.length;
@@ -8916,7 +8990,7 @@ function renderComunas(sem) {
   const max=sorted[0][1];
   el.innerHTML=sorted.map(([k,v])=>`
     <div class="an-bar-row">
-      <span class="an-bar-label">Com. ${k}</span>
+      <span class="an-bar-label">Com. ${opEsc(k)}</span>
       <div class="an-bar-track"><div class="an-bar-fill" style="width:${v/max*100}%;background:var(--gold)"></div></div>
       <span class="an-bar-n">${v}</span>
     </div>`).join('');
@@ -9305,15 +9379,11 @@ function renderAnMap(suc, sem) {
   }
 
   // ── HUD bottom-right: P vs NP + UPS ──────────────────────────────────────
-  let p=0, np=0;
-  suc.forEach(s => {
-    const v = norm(s.pnp||'');
-    if(v==='P'||v.includes('PROG')) p++;
-    else if(v==='NP'||v.includes('NO P')) np++;
-  });
-  const total = p + np || 1;
+  const {p,np,sd} = contarPNP(suc);
+  const total = suc.length || 1;
   set('hud-p',  p);
   set('hud-np', np);
+  set('hud-pnp-sd', sd);
   const pBar  = document.getElementById('hud-p-bar');
   const npBar = document.getElementById('hud-np-bar');
   if(pBar)  pBar.style.width  = Math.round(p/total*100)+'%';
@@ -10254,9 +10324,9 @@ function geoQuery(c1,c2,options={}) {
 }
 
 function geoCachedCoords(query, verifiedOnly=false, allowLegacy=true) {
-  const current=geoCache[query.key];
+  const current=geoCacheEntry(query.key);
   if(current && isInsideCABA(current.lat,current.lng) && (!verifiedOnly || current.verified)) return current;
-  const legacy=geoCache[query.legacy];
+  const legacy=allowLegacy&&!verifiedOnly ? geoCacheEntry(query.legacy) : null;
   if(allowLegacy && !verifiedOnly && legacy && isInsideCABA(legacy.lat,legacy.lng)) return {lat:legacy.lat,lng:legacy.lng,verified:false};
   return null;
 }
@@ -10285,7 +10355,7 @@ function geocodeResult(c1,c2,options={}) {
           const keys=Object.keys(geoCache);
           if(keys.length>=GEO_CACHE_MAX) delete geoCache[keys[0]];
         }
-        geoCache[query.key]=result.coords;
+        geoCache[query.key]={...result.coords,storedAt:Date.now()};
         geoCacheDirty=true;
       } else {
         if(geoSettled.size>=GEO_CACHE_MAX) geoSettled.delete(geoSettled.keys().next().value);
@@ -10436,11 +10506,15 @@ async function opGeocodePending() {
 //  MODAL TURNO
 // ════════════════════════════════════════════
 function abrirTurno(navigate=true) {
-  const suc=filtrados(), sem=filtroActivo==='p' ? [] : allSemaforos;
+  const incluyeSemaforos=filtroActivo!=='p';
+  const suc=filtrados(), sem=incluyeSemaforos ? allSemaforos : [];
+  const alcanceFiltro={alta:'Criticidad alta',media:'Criticidad media',baja:'Criticidad baja',p:'Programados',np:'No programados'}[filtroActivo];
+  const alcance=alcanceFiltro ? 'FILTRADO · '+alcanceFiltro : 'GENERAL';
+  const universo=`${suc.length} ${suc.length===1?'registro':'registros'} de Sucesos y Congestiones · ${incluyeSemaforos?sem.length+(sem.length===1?' semáforo':' semáforos'):'semáforos fuera del alcance'}`;
   const alta=suc.filter(s=>s.criticidad==='ALTA').length;
   const media=suc.filter(s=>s.criticidad==='MEDIA').length;
   const baja=suc.filter(s=>s.criticidad==='BAJA').length;
-  const np=suc.filter(s=>{const v=norm(s.pnp||'');return v==='NP'||v==='N'||v.startsWith('NO P');}).length;
+  const {np}=contarPNP(suc);
   const emerg=suc.filter(s=>s.emergencia==='SI'||s.emergencia==='S').length;
   const semAp=sem.filter(s=>s.tipoFalla.includes('APAGADO')).length;
   const semTit=sem.filter(s=>s.tipoFalla.includes('TITILANTE')).length;
@@ -10454,7 +10528,7 @@ function abrirTurno(navigate=true) {
   const rset = id => document.getElementById(id);
   if(rset('res-kpi-sucesos')) rset('res-kpi-sucesos').textContent=suc.length;
   if(rset('res-kpi-alta')) rset('res-kpi-alta').textContent=alta;
-  if(rset('res-kpi-sem')) rset('res-kpi-sem').textContent=sem.length;
+  if(rset('res-kpi-sem')) rset('res-kpi-sem').textContent=incluyeSemaforos?sem.length:'—';
   if(rset('res-kpi-bases')) rset('res-kpi-bases').textContent=basesActivas;
   const ce=rset('turno-critical');
   if(ce) ce.innerHTML=critSorted.slice(0,5).map((s,i)=>{
@@ -10466,8 +10540,8 @@ function abrirTurno(navigate=true) {
   const rows=[
     ['Sucesos activos',suc.length],['Alta criticidad',alta],['Media criticidad',media],
     ['Baja criticidad',baja],['No programados',np],['Con emergencia',emerg],
-    ['Semáforos con falla',sem.length],['— Apagados',semAp],['— Titilantes',semTit],
-    ['— Sin cobertura',semSC],
+    ...(incluyeSemaforos ? [['Semáforos con falla',sem.length],['— Apagados',semAp],['— Titilantes',semTit],
+    ['— Sin cobertura',semSC]] : []),
   ];
   const tb=document.getElementById('turno-rows');
   if(tb) tb.innerHTML=rows.map(([l,v])=>`<tr><td>${l}</td><td>${v}</td></tr>`).join('');
@@ -10480,13 +10554,22 @@ function abrirTurno(navigate=true) {
 
   // ── Texto en formato operativo ────────────────────────────────────────────
   const now=new Date();
-  const hora=now.toLocaleTimeString('es-AR',{hour:'2-digit',minute:'2-digit'});
-  const fecha=now.toLocaleDateString('es-AR',{weekday:'long',day:'2-digit',month:'2-digit',year:'numeric'});
+  const fecha=now.toLocaleDateString('es-AR',{timeZone:'America/Argentina/Buenos_Aires',weekday:'long',day:'2-digit',month:'2-digit',year:'numeric'});
+  const referencia=dqLastSuccess==null ? 'Sin lectura válida de Operativa' :
+    operationalReadLabel(dqLastSuccess) + (dqDataError?' · datos conservados tras un error':
+      (civilDay(buenosAiresCivil(now))!==civilDay(buenosAiresCivil(new Date(dqLastSuccess))) ||
+       Math.floor((now.getTime()-dqLastSuccess)/60000)>10)?' · lectura desactualizada':'');
+  const nivel=dqLastSuccess==null || (alcanceFiltro && !suc.length && !sem.length)
+    ? 'SIN DATOS PARA EVALUAR' : alta>=3?'ALTA':alta>=1?'MEDIA-ALTA':'NORMAL';
+  const iconoNivel={ALTA:'🔴 ','MEDIA-ALTA':'🟡 ',NORMAL:'🟢 '}[nivel] || '';
+  const tituloNivel=alcanceFiltro?'Nivel operativo del alcance filtrado':'Nivel operativo';
 
   const lines = [];
   lines.push(`RESUMEN OPERATIVO — ${fecha.toUpperCase()}`);
+  lines.push(`ALCANCE: ${alcance} · ${universo}`);
+  lines.push(`LECTURA DE OPERATIVA: ${referencia}`);
   lines.push('');
-  lines.push(`NIVEL OPERATIVO: ${alta>=3?'🔴 ALTA':alta>=1?'🟡 MEDIA-ALTA':'🟢 NORMAL'}`);
+  lines.push(`${tituloNivel.toUpperCase()}: ${iconoNivel}${nivel}`);
   lines.push('');
 
   // ── SUCESOS agrupados por tipo ──────────────────────────────────────────
@@ -10540,7 +10623,7 @@ function abrirTurno(navigate=true) {
       });
     });
   } else {
-    lines.push('Sin sucesos activos.');
+    lines.push(dqLastSuccess==null?'Sin lectura válida de sucesos.':alcanceFiltro?'Sin sucesos activos en este alcance.':'Sin sucesos activos.');
     lines.push('');
   }
 
@@ -10585,10 +10668,10 @@ function abrirTurno(navigate=true) {
         lines.push('');
       }
     });
-  } else {
+  } else if (incluyeSemaforos) {
     lines.push('🚦 *ACTUALIZACION SEMAFOROS*');
     lines.push('');
-    lines.push('Sin semáforos con falla activa.');
+    lines.push(dqLastSuccess==null?'Sin lectura válida de semáforos.':'Sin semáforos con falla activa.');
     lines.push('');
   }
 
@@ -10597,15 +10680,16 @@ function abrirTurno(navigate=true) {
   const ex=document.getElementById('resumen-ejecutivo');
   if(ex){
     const topBase=bSorted[0]?.[0]||'Sin datos';
-    const nivel=alta>=3?'ALTA':alta>=1?'MEDIA-ALTA':'NORMAL';
     const semFalla=sem.length;
     ex.innerHTML=[
+      `<div class="exec-line">Alcance: <span class="exec-strong">${opEsc(alcance)}</span> · ${opEsc(universo)}.</div>`,
+      `<div class="exec-line">Lectura de Operativa: <span class="exec-strong">${opEsc(referencia)}</span>.</div>`,
       `<div class="exec-line"><span class="exec-strong">${suc.length}</span> sucesos activos.</div>`,
       `<div class="exec-line"><span class="exec-strong">${media}</span> de criticidad media.</div>`,
-      `<div class="exec-line"><span class="exec-strong">${semFalla}</span> semáforos fuera de servicio.</div>`,
+      incluyeSemaforos ? `<div class="exec-line"><span class="exec-strong">${semFalla}</span> semáforos fuera de servicio.</div>` : '',
       `<div class="exec-line">Base más exigida: <span class="exec-strong">${opEsc(topBase)}</span>.</div>`,
-      `<div class="exec-line">Nivel operativo: <span class="exec-strong">${nivel}</span>.</div>`,
-      alta===0 ? `<div class="exec-line">Sin eventos de criticidad alta.</div>` : `<div class="exec-line">${alta} evento${alta===1?'':'s'} de criticidad alta.</div>`
+      `<div class="exec-line">${tituloNivel}: <span class="exec-strong">${nivel}</span>.</div>`,
+      dqLastSuccess==null?'':alta===0 ? `<div class="exec-line">Sin eventos de criticidad alta${alcanceFiltro?' en este alcance':''}.</div>` : `<div class="exec-line">${alta} evento${alta===1?'':'s'} de criticidad alta.</div>`
     ].join('');
   }
   if (navigate) switchAnalysisView('resumen');
@@ -10819,6 +10903,8 @@ function addTTFlowLayer(map) {
 function removeTTFlowLayer(map) {
   if (!map) return;
   if (map === anMap && ttFlowLayerAn) {
+    map._ttPointRequest=(map._ttPointRequest||0)+1;
+    clearTTHighlight();
     try{map.removeLayer(ttFlowLayerAn);}catch(e){} ttFlowLayerAn=null;
     const leg = document.getElementById('tt-legend');
     if (leg) leg.classList.remove('on');
@@ -10992,15 +11078,23 @@ function dc25EnsureStyleControl(map){
 //   enableMapDiagnostics(true)
 //   enableMapDiagnostics(false)
 const mapInfraDiag = {
-  enabled: localStorage.getItem('sup_map_diag') === '1',
+  enabled: false,
   requestsActive: 0, requestsTotal: 0, requestsRejected: 0,
   apis: Object.create(null), maps: Object.create(null)
 };
+let mapDiagnosticsTimer=null;
+try { mapInfraDiag.enabled=localStorage.getItem('sup_map_diag')==='1'; } catch(_e) {}
 function enableMapDiagnostics(enabled=true) {
   mapInfraDiag.enabled = !!enabled;
   try { localStorage.setItem('sup_map_diag', enabled ? '1' : '0'); } catch(e) {}
   console.info(`[MAP-DIAG] ${enabled ? 'ACTIVADO' : 'DESACTIVADO'}`);
-  if (enabled) printMapDiagnostics();
+  if (enabled) {
+    printMapDiagnostics();
+    if(mapDiagnosticsTimer===null)mapDiagnosticsTimer=setInterval(printMapDiagnostics,10000);
+  } else if(mapDiagnosticsTimer!==null) {
+    clearInterval(mapDiagnosticsTimer);
+    mapDiagnosticsTimer=null;
+  }
 }
 window.enableMapDiagnostics = enableMapDiagnostics;
 function mapDiagRequestStart(provider) {
@@ -11024,9 +11118,9 @@ function printMapDiagnostics() {
     '🔑 Estado APIs':Object.fromEntries(Object.entries(mapInfraDiag.apis).map(([k,v])=>[k,v.status]))
   };
   console.table(rows);
-  if (mapInfraDiag.enabled) setTimeout(()=>{ if(mapInfraDiag.enabled) printMapDiagnostics(); }, 10000);
 }
 window.printMapDiagnostics = printMapDiagnostics;
+if(mapInfraDiag.enabled)mapDiagnosticsTimer=setInterval(printMapDiagnostics,10000);
 
 function mapInfraProvider(map) {
   return map?._infraProvider || '—';
@@ -11087,6 +11181,43 @@ function cmWatchDarkBaseTiles(map, layer, id, candidates, index){
     });
   });
 }
+function watchVisibleDarkTiles(map, layer, id, candidates, index) {
+  const tiles = new Map();
+  const evaluate=()=>queueMicrotask(()=>{
+    if(baseLayers[id]!==layer || layer.isLoading() || map._animatingZoom) return;
+    const container=map.getContainer();
+    if(!container.clientWidth || !container.clientHeight) return;
+    const zoom=Math.min(Math.round(map.getZoom()),candidates[index].maxNativeZoom);
+    const geo=map.getBounds(), size=layer.getTileSize();
+    const min=map.project(geo.getNorthWest(),zoom), max=map.project(geo.getSouthEast(),zoom);
+    let failures=0;
+    for(const {coords,loaded} of tiles.values()) {
+      const x=coords.x*size.x,y=coords.y*size.y;
+      if(coords.z!==zoom || x>=max.x || y>=max.y ||
+         x+size.x<=min.x || y+size.y<=min.y) continue;
+      if(loaded) return;
+      failures++;
+    }
+    // Un error aislado o una tesela en el búfer no demuestra caída del mapa.
+    if(failures<2) return;
+    if(index+1<candidates.length) {
+      map._dc26ProviderIndex=index+1;
+      console.warn('[Mapa base] Stadia sin teselas visibles. Se activa CARTO Dark Matter.');
+      applyBaseTile(map);
+    } else {
+      const status=map._dc25Status;
+      if(status){status.hidden=false;status.textContent='Mapa base no disponible · Revisar conexión';}
+      const provider=map===plMap&&document.getElementById('pl-map-provider');
+      if(provider)provider.textContent='Mapa base sin conexión';
+    }
+  });
+  layer.on('tileload',({tile,coords})=>tiles.set(tile,{coords,loaded:true}));
+  layer.on('tileerror',({tile,coords})=>tiles.set(tile,{coords,loaded:false}));
+  layer.on('tileunload tileabort',({tile})=>tiles.delete(tile));
+  layer.on('load',evaluate);
+  map.on('moveend',evaluate);
+  layer.once('remove',()=>map.off('moveend',evaluate));
+}
 function applyBaseTile(map){
   if(!map||typeof L==='undefined')return;
   const id=map._leaflet_id;
@@ -11138,7 +11269,7 @@ function applyBaseTile(map){
     if(baseLayers[id]!==layer)return;
     map._infraTileErrors++;
     mapInfraRecord(map,candidate.provider,'fail');
-    if(watchDarkTiles)return;
+    if(style==='dark')return;
     if(map._infraTileErrors>=3){
       if(index+1<candidates.length){
         map._dc26ProviderIndex=index+1;
@@ -11154,6 +11285,7 @@ function applyBaseTile(map){
     }
   });
   if(watchDarkTiles)cmWatchDarkBaseTiles(map,layer,id,candidates,index);
+  else if(style==='dark')watchVisibleDarkTiles(map,layer,id,candidates,index);
   layer.addTo(map);
   layer.bringToBack();
   dc25EnsureStyleControl(map);
@@ -11188,6 +11320,8 @@ const TT_CACHE_TTL_PEAK    = 3  * 60 * 1000; // 3 min — horario pico (7-22h)
 const TT_CACHE_TTL_OFFPEAK = 10 * 60 * 1000; // 10 min — horario valle (22-7h)
 const TT_MIN_ZOOM = 13;
 const ttCache = new Map();
+const ttPending = new Map();
+const TT_CACHE_MAX = 160, TT_TIMEOUT_MS = 8000;
 
 // Round-robin index — no persiste entre sesiones (todas las keys son frescas)
 let ttKeyIdx = 0;
@@ -11218,37 +11352,93 @@ function ttCacheTTL() {
 }
 
 function ttCacheKey(type, ...args) {
-  return `${type}:${args.map(v => Math.round(v * 1000) / 1000).join(',')}`;
+  return `${type}:${args.join(',')}`;
 }
 
-async function ttFetch(url, cacheKey) {
-  // Cache hit
-  if (ttCache.has(cacheKey)) {
-    const { data, ts } = ttCache.get(cacheKey);
-    if (Date.now() - ts < ttCacheTTL()) return data;
-  }
+function ttIssue(code, message, status) {
+  return Object.assign(new Error(message),{code,status});
+}
 
-  // Un intento por key — si la activa devuelve 403/429, rotar y reintentar
-  const startIdx = ttKeyIdx;
-  for (let attempt = 0; attempt < TT_KEYS.length; attempt++) {
-    const keyedUrl = url.replace(/([?&]key=)[^&]+/, `$1${TT_KEY()}`);
-    try {
-      mapDiagRequestStart('TomTom');
-      const r = await fetch(keyedUrl);
-      mapDiagRequestEnd('TomTom', r.ok, String(r.status));
-      if (r.status === 403 || r.status === 429) {
-        ttRotateKey(`API HTTP ${r.status}`);
-        if (ttKeyIdx === startIdx) break; // recorrimos todas las keys
-        continue;
-      }
-      if (!r.ok) return null;
-      const data = await r.json();
-      ttCache.set(cacheKey, { data, ts: Date.now() });
-      return data;
-    } catch(e) { mapDiagRequestEnd('TomTom', false, 'NETWORK'); return null; }
+function ttValidResponse(data, type) {
+  if(type==='inc'){
+    return Array.isArray(data?.incidents)&&data.incidents.every(inc=>{
+      if(!inc||typeof inc!=='object'||Array.isArray(inc))return false;
+      const geometry=inc.geometry;
+      const point=c=>Array.isArray(c)&&c.length>=2&&Number.isFinite(c[0])&&Number.isFinite(c[1]);
+      if(geometry && (geometry.type==='Point' ? !point(geometry.coordinates) :
+        !Array.isArray(geometry.coordinates)||!geometry.coordinates.every(point)))return false;
+      const props=inc.properties;
+      return props==null||(typeof props==='object'&&!Array.isArray(props)&&
+        (props.roadNumbers==null||Array.isArray(props.roadNumbers))&&
+        (props.events==null||Array.isArray(props.events)));
+    });
   }
-  console.warn('[TomTom] Todas las keys fallan en API. Verificar portal TomTom.');
-  return null;
+  const flow=data?.flowSegmentData;
+  return flow===null || (Number.isFinite(flow?.currentSpeed)&&Number.isFinite(flow?.freeFlowSpeed)&&
+    (flow.coordinates==null||(Array.isArray(flow.coordinates.coordinate)&&
+      flow.coordinates.coordinate.every(c=>Number.isFinite(c?.latitude)&&Number.isFinite(c?.longitude)))));
+}
+
+async function ttRequest(url, type) {
+  const start = ttKeyIdx;
+  let lastError;
+  for (let attempt=0;attempt<TT_KEYS.length;attempt++) {
+    const index=(start+attempt)%TT_KEYS.length;
+    const keyedUrl=url.replace(/([?&]key=)[^&]+/, (_match,prefix)=>prefix+TT_KEYS[index]);
+    const ctrl=new AbortController();
+    let timer, status='NETWORK', ok=false;
+    mapDiagRequestStart('TomTom');
+    try {
+      const read=(async()=>{
+        const response=await fetch(keyedUrl,{signal:ctrl.signal});
+        if(!response.ok)throw ttIssue('http','HTTP '+response.status,response.status);
+        let data;
+        try{data=await response.json();}
+        catch(e){
+          if(e instanceof SyntaxError)throw ttIssue('invalid','Respuesta inválida');
+          throw e;
+        }
+        if(!ttValidResponse(data,type))throw ttIssue('invalid','Respuesta inválida');
+        status=String(response.status);
+        return data;
+      })();
+      const timeout=new Promise((_,reject)=>{
+        timer=setTimeout(()=>{
+          reject(ttIssue('timeout','Tiempo de espera agotado'));
+          ctrl.abort();
+        },TT_TIMEOUT_MS);
+      });
+      const data=await Promise.race([read,timeout]);
+      ok=true;
+      return data;
+    } catch(error) {
+      const issue=error.code==='http'||error.code==='timeout'||error.code==='invalid'
+        ? error : ttIssue('network','Error de red o lectura');
+      status=issue.status ? String(issue.status) : issue.code.toUpperCase();
+      if(issue.status!==403&&issue.status!==429)throw issue;
+      lastError=issue;
+      if(ttKeyIdx===index)ttRotateKey('API HTTP '+issue.status);
+    } finally {
+      clearTimeout(timer);
+      mapDiagRequestEnd('TomTom',ok,status);
+    }
+  }
+  throw lastError || ttIssue('invalid','Consulta no disponible');
+}
+
+function ttFetch(url, cacheKey) {
+  const now=Date.now(), ttl=ttCacheTTL();
+  for(const [key,entry] of ttCache)if(now>=entry.expiresAt || now-entry.ts>=ttl)ttCache.delete(key);
+  if(ttCache.has(cacheKey))return Promise.resolve(ttCache.get(cacheKey).data);
+  if(ttPending.has(cacheKey))return ttPending.get(cacheKey);
+  const pending=ttRequest(url,cacheKey.split(':',1)[0]).then(data=>{
+    const ts=Date.now();
+    if(ttCache.size>=TT_CACHE_MAX)ttCache.delete(ttCache.keys().next().value);
+    ttCache.set(cacheKey,{data,ts,expiresAt:ts+ttCacheTTL()});
+    return data;
+  }).finally(()=>ttPending.delete(cacheKey));
+  ttPending.set(cacheKey,pending);
+  return pending;
 }
 
 function updateTTCounter() {
@@ -11261,8 +11451,15 @@ function updateTTCounter() {
 }
 let ttHoverLayer = null;
 
-async function highlightSegment(lat, lng) {
-  if (ttHoverLayer) { try{anMap.removeLayer(ttHoverLayer);}catch(e){} ttHoverLayer = null; }
+function clearTTHighlight() {
+  if(!ttHoverLayer)return;
+  anMap?.removeLayer(ttHoverLayer);
+  ttHoverLayer=null;
+}
+
+async function highlightSegment(lat, lng, map, request) {
+  if(map!==anMap)return;
+  clearTTHighlight();
   if (!ttFlowLayerAn) return;
 
   // Zoom check — por debajo de TT_MIN_ZOOM los segmentos son poco útiles
@@ -11272,6 +11469,7 @@ async function highlightSegment(lat, lng) {
     const cacheKey = ttCacheKey('flow', lat, lng);
     const url = `https://api.tomtom.com/traffic/services/4/flowSegmentData/relative0/18/json?key=${TT_KEY()}&point=${lat},${lng}&unit=KMPH`;
     const d = await ttFetch(url, cacheKey);
+    if(map._ttPointRequest!==request || !ttFlowLayerAn || filtroActivo!=='congestion' || routeMode)return;
     if (!d) return;
     const seg = d.flowSegmentData;
     if (!seg?.coordinates?.coordinate) return;
@@ -11305,6 +11503,7 @@ async function onTTMapClick(e) {
   if (filtroActivo !== 'congestion') return;
   const { lat, lng } = e.latlng;
   const map = e.target;
+  const request=map._ttPointRequest=(map._ttPointRequest||0)+1;
 
   // Zoom check — no hacer consultas con zoom bajo
   if (map.getZoom() < TT_MIN_ZOOM) {
@@ -11315,7 +11514,7 @@ async function onTTMapClick(e) {
   }
 
   // Highlight del tramo (usa mismo cache key que el popup)
-  highlightSegment(lat, lng);
+  highlightSegment(lat, lng, map, request);
 
   const loadingPopup = L.popup({ maxWidth: 220 })
     .setLatLng(e.latlng)
@@ -11335,6 +11534,9 @@ async function onTTMapClick(e) {
     ttFetch(incUrl,  ttCacheKey('inc',  lat, lng)),
     ttFetch(flowUrl, ttCacheKey('flow', lat, lng)),
   ]);
+  if(map._ttPointRequest!==request || filtroActivo!=='congestion' || routeMode)return;
+  const errors=[['Incidentes',incRes],['Flujo',flowRes]].filter(([,result])=>result.status==='rejected')
+    .map(([label,result])=>label+' · '+result.reason.message);
 
   const allInc = incRes.status==='fulfilled'  ? (incRes.value?.incidents||[])     : [];
   const flow   = flowRes.status==='fulfilled' ? flowRes.value?.flowSegmentData    : null;
@@ -11352,33 +11554,39 @@ async function onTTMapClick(e) {
   const magColors = {0:'#666',1:'#22c55e',2:'#FBBB0D',3:'#f97316',4:'#ef4444'};
   const magLabels = {0:'Sin impacto',1:'Leve',2:'Moderado',3:'Grave',4:'Vía bloqueada'};
   const weatherCats = [2,4,5,8,9];
+  const labelFor = (labels, value, fallback) =>
+    (typeof value === 'number' || typeof value === 'string') && Object.hasOwn(labels,value) ? labels[value] : fallback;
 
   function renderInc(props, compact=false) {
     const mag=props.magnitudeOfDelay??0, icon=props.iconCategory||0;
-    const color=magColors[mag]||'#666';
+    const color=labelFor(magColors,mag,'#666');
     const isClos=mag===4||icon===11||icon===14;
     const dIcon=(isClos&&weatherCats.includes(icon))?11:icon;
+    const iconName=labelFor(categoryIcons,dIcon,'warning');
+    const severity=labelFor(magLabels,mag,'');
+    const from=opEsc(props.from);
+    const to=props.to&&props.to!==props.from ? opEsc(props.to) : '';
     let h='';
     if (compact) {
       return `<div style="display:flex;align-items:center;gap:6px;padding:5px 0;border-top:1px solid rgba(255,255,255,0.05)">
-        <span style="font-size:12px">${uiIcon(categoryIcons[dIcon]||'warning')}</span>
+        <span style="font-size:12px">${uiIcon(iconName)}</span>
         <div style="flex:1;min-width:0">
-          <div style="font-size:10px;font-weight:600;color:#ccc;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${props.from||'Sin ubicación'}</div>
-          ${props.to&&props.to!==props.from?`<div style="font-size:9px;color:#555">→ ${props.to}</div>`:''}
+          <div style="font-size:10px;font-weight:600;color:#ccc;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${from||'Sin ubicación'}</div>
+          ${to?`<div style="font-size:9px;color:#555">→ ${to}</div>`:''}
         </div>
-        <span style="font-size:9px;font-weight:700;color:${color};flex-shrink:0">${magLabels[mag]||''}</span>
+        <span style="font-size:9px;font-weight:700;color:${color};flex-shrink:0">${severity}</span>
       </div>`;
     }
-    h += `<div style="color:${color};font-size:9px;font-weight:700;letter-spacing:1px;text-transform:uppercase;margin-bottom:6px">${uiIcon(categoryIcons[dIcon]||'warning',true)}${catLabels[dIcon]||'Incidente'}</div>`;
-    if (props.from) h += `<div style="font-weight:700;font-size:13px;color:#fff;margin-bottom:${props.to&&props.to!==props.from?'2':'5'}px">${props.from}</div>`;
-    if (props.to&&props.to!==props.from) h += `<div style="color:#666;font-size:10px;margin-bottom:5px">→ ${props.to}</div>`;
+    h += `<div style="color:${color};font-size:9px;font-weight:700;letter-spacing:1px;text-transform:uppercase;margin-bottom:6px">${uiIcon(iconName,true)}${labelFor(catLabels,dIcon,'Incidente')}</div>`;
+    if (from) h += `<div style="font-weight:700;font-size:13px;color:#fff;margin-bottom:${to?'2':'5'}px">${from}</div>`;
+    if (to) h += `<div style="color:#666;font-size:10px;margin-bottom:5px">→ ${to}</div>`;
     // Números de ruta/calle si están disponibles
-    if (props.roadNumbers?.length) h += `<div style="color:#555;font-size:9px;margin-bottom:4px">${uiIcon('road',true)}${props.roadNumbers.join(', ')}</div>`;
+    if (Array.isArray(props.roadNumbers) && props.roadNumbers.length) h += `<div style="color:#555;font-size:9px;margin-bottom:4px">${uiIcon('road',true)}${opEsc(props.roadNumbers.join(', '))}</div>`;
     const desc=props.events?.[0]?.description;
     // Para cierres, mostrar causa además de descripción
     if (desc) {
       const isClos2 = mag===4||icon===11||icon===14;
-      h += `<div style="color:#888;font-size:10px;margin-bottom:6px;line-height:1.5">${desc}</div>`;
+      h += `<div style="color:#888;font-size:10px;margin-bottom:6px;line-height:1.5">${opEsc(desc)}</div>`;
       // Código del evento (causa del cierre)
       const code = props.events?.[0]?.code;
       if (isClos2 && code) {
@@ -11387,17 +11595,18 @@ async function onTTMapClick(e) {
           202:'Viento fuerte',300:'Obra vial',301:'Mantenimiento',400:'Cierre policial',
           401:'Evento especial',402:'Manifestación',500:'Inundación',501:'Derrumbe',
         };
-        const causa = causas[code] || `Código ${code}`;
+        const causa = labelFor(causas,code,null) || `Código ${opEsc(code)}`;
         h += `<div style="font-size:9px;color:#555;margin-bottom:5px">Causa: ${causa}</div>`;
       }
     }
-    h += `<span style="display:inline-block;padding:2px 8px;border-radius:3px;font-size:9px;font-weight:700;background:${color}22;color:${color};border:1px solid ${color}44;margin-bottom:6px">${magLabels[mag]||''}</span>`;
+    h += `<span style="display:inline-block;padding:2px 8px;border-radius:3px;font-size:9px;font-weight:700;background:${color}22;color:${color};border:1px solid ${color}44;margin-bottom:6px">${severity}</span>`;
     if (props.delay&&props.delay>60) h += `<div style="color:${color};font-size:11px;margin-bottom:4px">${uiIcon('timer',true)}Demora: <b>${Math.round(props.delay/60)} min</b></div>`;
     if (props.startTime) { const t=new Date(props.startTime).toLocaleTimeString('es-AR',{hour:'2-digit',minute:'2-digit'}); h += `<div style="color:#555;font-size:9px;margin-bottom:3px">${uiIcon('calendar',true)}Activo desde: ${t}</div>`; }
     return h;
   }
 
   let html = `<div style="min-width:210px;max-width:270px;font-family:Inter,sans-serif;font-size:12px">`;
+  if(errors.length)html+=`<div style="color:#888;font-size:10px;margin-bottom:5px">${opEsc(errors.join(' · '))}</div>`;
   let isClosure = false;
 
   if (incidents.length > 0) {
@@ -11439,7 +11648,7 @@ async function onTTMapClick(e) {
     <div style="font-size:9px;color:#555;margin-top:4px">${fl} — ${Math.round(ratio*100)}% del flujo libre</div>`;
   }
 
-  if (!incidents.length && !flow) html+=`<div style="color:#555;font-size:10px">Sin datos en este punto</div>`;
+  if (!errors.length && !incidents.length && !flow) html+=`<div style="color:#555;font-size:10px">Sin datos en este punto</div>`;
   html+=`<div style="font-size:8px;color:#333;margin-top:8px;text-align:right">© TomTom</div></div>`;
   loadingPopup.setContent(html);
 }
@@ -11522,87 +11731,104 @@ async function calcRoute(map) {
     }));
 
     // Consultar Flow Segment Data en cada punto en paralelo
-    const results = await Promise.all(samplePoints.map(async p => {
+    const samples = await Promise.allSettled(samplePoints.map(async p => {
       const url = `https://api.tomtom.com/traffic/services/4/flowSegmentData/relative0/18/json`
         + `?key=${TT_KEY()}&point=${p.lat},${p.lng}&unit=KMPH`;
       const d = await ttFetch(url, ttCacheKey('flow', p.lat, p.lng));
       return d?.flowSegmentData || null;
     }));
 
+    if(routePoints[0]!==A||routePoints[1]!==B)return;
+    const results=samples.map(sample=>{
+      const flow=sample.status==='fulfilled' ? sample.value : null;
+      return flow && flow.currentSpeed>=0 && flow.freeFlowSpeed>0 ? flow : null;
+    });
     const valid = results.filter(Boolean);
-    if (!valid.length) throw new Error('Sin datos');
+    const errors=[...new Set(samples.flatMap(sample=>sample.status==='rejected'
+      ? [sample.reason?.message||'Error consultando el flujo'] : []))];
+    const unmeasured=samples.filter((sample,i)=>sample.status==='fulfilled'&&!results[i]).length;
+    const totalSegments=samplePoints.length-1;
+    const coverage=count=>`${valid.length} de ${samplePoints.length} puntos medidos · ${count} de ${totalSegments} tramos representados`;
+    const details=[
+      unmeasured ? `${unmeasured} ${unmeasured===1?'punto sin medición':'puntos sin medición'}` : '',
+      ...errors,
+    ].filter(Boolean).map(opEsc).join(' · ');
+    if (!valid.length) {
+      L.popup().setLatLng([midLat,midLng]).setContent(
+        `<div style="color:#888;font-size:11px;font-family:Inter"><b>${errors.length?'No se pudo medir el flujo':'Sin datos de flujo'}</b><br>${coverage(0)}${details?'<br>'+details:''}</div>`
+      ).openOn(map);
+      return;
+    }
 
-    // Calcular métricas agregadas
+    // Promedios de las muestras utilizables, incluidos los puntos sin un tramo adyacente medido.
     const avgSpeed    = valid.reduce((s,r) => s + r.currentSpeed, 0) / valid.length;
     const avgFree     = valid.reduce((s,r) => s + r.freeFlowSpeed, 0) / valid.length;
-    const avgRatio    = valid.reduce((s,r) => s + (r.freeFlowSpeed > 0 ? r.currentSpeed/r.freeFlowSpeed : 1), 0) / valid.length;
-    const minRatio    = Math.min(...valid.map(r => r.freeFlowSpeed > 0 ? r.currentSpeed/r.freeFlowSpeed : 1));
+    const avgRatio    = valid.reduce((s,r) => s + r.currentSpeed/r.freeFlowSpeed, 0) / valid.length;
 
-    // Nivel de congestión por segmento
-    const segLevels = valid.map(r => {
-      const ratio = r.freeFlowSpeed > 0 ? r.currentSpeed/r.freeFlowSpeed : 1;
+    const pointLevels = results.map(r => {
+      if(!r)return 0;
+      const ratio = r.currentSpeed/r.freeFlowSpeed;
       return ratio > 0.8 ? 1 : ratio > 0.6 ? 2 : ratio > 0.3 ? 3 : 4;
     });
-    const worstLevel = Math.max(...segLevels);
-    const distKm = (Math.hypot(B.lat-A.lat, B.lng-A.lng) * 111).toFixed(1);
-
-    // Color de la polilínea basado en peor punto
+    const worstLevel = Math.max(...pointLevels);
+    const endpoints = [[A.lat,A.lng],[B.lat,B.lng]];
+    const distKm = (map.distance(...endpoints) / 1000).toFixed(1);
     const colors = ['','#22c55e','#FBBB0D','#f97316','#ef4444'];
     const labels = ['','Fluido','Lento','Congestionado','Detenido'];
-    const lineColor = colors[worstLevel];
+    const dc = colors[worstLevel];
 
-    // Dibujar línea entre A y B con color del peor tramo
-    if (routeLayer) { try{map.removeLayer(routeLayer);}catch(e){} }
-    routeLayer = L.polyline([[A.lat,A.lng],[B.lat,B.lng]], {
-      color: lineColor, weight: 6, opacity: 0.9,
-      dashArray: worstLevel >= 3 ? '8,4' : null,
-    }).addTo(map);
-    map.fitBounds(routeLayer.getBounds().pad(0.2));
-
-    // Segmentos coloreados individuales
-    const segLines = samplePoints.slice(0,-1).map((p, i) => {
-      const lv = segLevels[i] || 1;
-      return L.polyline(
+    // Solo conectar muestras consecutivas válidas. Cada tramo toma el peor nivel de sus extremos.
+    const segLines = samplePoints.slice(0,-1).flatMap((p, i) => {
+      if(!pointLevels[i]||!pointLevels[i+1])return [];
+      const lv = Math.max(pointLevels[i],pointLevels[i+1]);
+      return [L.polyline(
         [[p.lat, p.lng],[samplePoints[i+1].lat, samplePoints[i+1].lng]],
         {color: colors[lv], weight: 7, opacity: 0.85}
-      ).addTo(map);
+      )];
     });
-    if (!routeLayer._segLines) routeLayer._segLines = [];
-    routeLayer._segLines = segLines;
+    const partial=segLines.length!==totalSegments;
+    if (routeLayer) { try{map.removeLayer(routeLayer);}catch(e){} }
+    routeLayer=null;
+    if(segLines.length){
+      const layers=partial ? segLines : [L.polyline(endpoints,{
+        color:dc, weight:6, opacity:0.9, dashArray:worstLevel>=3?'8,4':null,
+      }), ...segLines];
+      routeLayer=L.layerGroup(layers).addTo(map);
+      map.fitBounds(L.latLngBounds(endpoints).pad(0.2));
+    }
 
-    const dc = colors[worstLevel];
-    const congPct = Math.round((1 - avgRatio) * 100);
+    const flowPct = Math.round(avgRatio * 100);
 
     L.popup({maxWidth:270}).setLatLng([midLat, midLng])
       .setContent(`<div style="min-width:210px;font-family:Inter,sans-serif;font-size:12px">
         <div style="color:#38bdf8;font-size:9px;font-weight:700;letter-spacing:1px;text-transform:uppercase;margin-bottom:8px">${uiIcon('chart',true)}Análisis de traza A → B</div>
         <div style="display:flex;justify-content:space-between;margin-bottom:4px">
-          <span style="color:#777">Distancia aprox.</span>
+          <span style="color:#777">Distancia directa A–B</span>
           <span style="font-family:monospace;font-weight:700;color:#fff">${distKm} km</span>
         </div>
         <div style="display:flex;justify-content:space-between;margin-bottom:4px">
-          <span style="color:#777">Velocidad promedio</span>
+          <span style="color:#777">Velocidad media medida</span>
           <span style="font-family:monospace;font-weight:700;color:${dc}">${Math.round(avgSpeed)} km/h</span>
         </div>
         <div style="display:flex;justify-content:space-between;margin-bottom:8px">
-          <span style="color:#777">Velocidad libre</span>
+          <span style="color:#777">Velocidad libre media</span>
           <span style="font-family:monospace;color:#555">${Math.round(avgFree)} km/h</span>
         </div>
         <div style="height:6px;background:rgba(255,255,255,0.07);border-radius:3px;overflow:hidden;margin-bottom:4px">
-          <div style="height:100%;width:${Math.round(avgRatio*100)}%;background:${dc};border-radius:3px"></div>
+          <div style="height:100%;width:${Math.min(flowPct,100)}%;background:${dc};border-radius:3px"></div>
         </div>
-        <div style="font-size:9px;color:#555;margin-bottom:8px">${Math.round(avgRatio*100)}% del flujo libre — ${congPct}% de congestión</div>
+        <div style="font-size:9px;color:#555;margin-bottom:8px">${flowPct}% del flujo libre (promedio de muestras)</div>
         <div style="padding:5px 8px;background:${dc}18;border:1px solid ${dc}44;border-radius:4px;font-size:10px;color:${dc};font-weight:600;margin-bottom:6px">
-          ${labels[worstLevel]} — ${valid.length} segmentos analizados
+          Peor muestra: ${labels[worstLevel]}<br>${partial?'Cobertura parcial · ':''}${coverage(segLines.length)}
         </div>
-        ${worstLevel >= 3 ? `<div style="font-size:9px;color:#f97316;margin-bottom:4px">${uiIcon('warning',true)}Hay tramos con congestión severa en la traza</div>` : ''}
+        ${details ? `<div style="font-size:9px;color:#777;margin-bottom:4px">${details}</div>` : ''}
         <button onclick="clearRoute();toggleRouteMode()" style="margin-top:4px;width:100%;padding:4px;background:rgba(255,255,255,0.05);border:1px solid rgba(255,255,255,0.1);border-radius:4px;color:#888;font-size:9px;cursor:pointer">${uiIcon('close',true)}Limpiar</button>
       </div>`).openOn(map);
 
   } catch(err) {
-    console.warn('Flow analysis error:', err);
+    if(routePoints[0]!==A||routePoints[1]!==B)return;
     L.popup().setLatLng([midLat, midLng])
-      .setContent(`<div style="color:#ef4444;font-size:11px;font-family:Inter">Error analizando tráfico</div>`)
+      .setContent(`<div style="color:#ef4444;font-size:11px;font-family:Inter">${opEsc(err.message||'Error analizando tráfico')}</div>`)
       .openOn(map);
   }
 }
@@ -11753,8 +11979,13 @@ function obDaysRemaining(o) {
 }
 
 function obWithinCivilDay(o, day) {
-  const start = parseObrasDate(o.inicio), end = parseObrasDate(obEffectiveEnd(o));
-  return !!start && !!end && civilDay(start)<=day && day<=civilDay(end);
+  const window = obCivilInterval(o);
+  return !!window && window.from<=day && day<=window.to;
+}
+
+function obCivilInterval(o) {
+  const from = operationalDateKey(o.inicio), to = operationalDateKey(obEffectiveEnd(o));
+  return from&&to&&from<=to ? {from,to} : null;
 }
 
 function isRechazada(o) {
@@ -12093,9 +12324,9 @@ async function cargarObras() {
   }
   let published = false;
   try {
-    const objs = await readRadarAuxCSV(CSV_OBRAS,'Obras',[['CALLE'],['INICIO'],['FIN','PRORROGA']]);
+    const objs = await readObrasCSV();
     const today = civilDay(buenosAiresCivil());
-    allObras = objs.map(r => ({
+    const works = objs.map(r => ({
       ingreso:      r['INGRESO'] || '',
       estado:       (r['ESTADO'] || '').trim(),
       expediente:   r['EXPEDIENTE'] || '',
@@ -12114,13 +12345,22 @@ async function cargarObras() {
       observaciones:r['OBSERVACIONES'] || '',
       vigencia:     r['VIGENCIA'] || '',
       lat: null, lng: null,
-    })).filter(o=>obWithinCivilDay(o,today));
+    }));
+    const schedule = works.flatMap(obra=>{
+      const interval = obCivilInterval(obra);
+      return interval ? [{obra,...interval}] : [];
+    });
+    allObras = schedule.filter(({from,to})=>from<=today&&today<=to).map(({obra})=>obra);
+    obrasParaConflictos = schedule;
+    if(typeof grIntelVersion!=='undefined') grIntelVersion++;
+    if(typeof grConflictLayer!=='undefined'&&grConflictLayer) grConflictLayer._grConflictTargetIdx=null;
     read.lastSuccess = Date.now();
     read.failed = false;
     published = true;
     populateObrasSelects();
     renderObrasStats();
     renderObrasList();
+    if (document.getElementById('view-gruas')?.classList.contains('active')) renderGruas();
     if (!obMap) initObMap();
     obrasGeocodePending();
 
@@ -12199,7 +12439,7 @@ function grWithinNext7(value) {
 function grAddress(g) {
   const street = typeof g.calle === 'string' ? g.calle.trim() : String(g.calle ?? '').trim();
   const height = typeof g.altura === 'string' ? g.altura.trim() : String(g.altura ?? '').trim();
-  if (typeof g.calle !== 'string' || typeof g.altura !== 'string') console.error('[GRÚAS][DEBUG] CALLE/ALTURA con tipo inesperado', {idx:g._idx,calle:g.calle,calleTipo:typeof g.calle,altura:g.altura,alturaTipo:typeof g.altura,registro:g});
+  if (typeof g.calle !== 'string' || typeof g.altura !== 'string') console.error('[GRÚAS][DEBUG] CALLE/ALTURA con tipo inesperado', {calleTipo:typeof g.calle,alturaTipo:typeof g.altura});
   if (!street && !height) return 'Sin dirección';
   return [street, height].filter(Boolean).join(' ');
 }
@@ -12274,7 +12514,6 @@ async function grGeocodeCandidates(g, current) {
     if(!current())return null;
     // ESTE es el mismo pipeline de Obras: mismo obGeoQuery() y misma
     // geocode(), que a su vez comparte geoCache, USIG y Nominatim.
-    console.log('[GRUA GEO]', { direccion: `${q.c1}${q.c2 ? ' y ' + q.c2 : ''}`, lat: null, lng: null, etapa: 'antes-geocode', query: q });
     const coords = await geocode(q.c1, q.c2);
     if (coords) return { ...coords, c1:q.c1, c2:q.c2 };
   }
@@ -12283,8 +12522,8 @@ async function grGeocodeCandidates(g, current) {
 
 // ── Jerarquización operativa por ESTADO ─────────────────────────────────────
 function grStatusTier(status) {
-  if (typeof status !== 'string') console.error('[GRÚAS][DEBUG] ESTADO con tipo inesperado', {value:status,type:typeof status,isArray:Array.isArray(status),stack:new Error().stack});
-  const s = norm(status || '');
+  if (typeof status !== 'string') console.error('[GRÚAS][DEBUG] ESTADO con tipo inesperado', {tipo:typeof status});
+  const s = norm(String(status || ''));
   if (!s) return 'unknown';
   if (/ANUL|CANCEL|BAJA|RECHAZ|SUSPEND|FINALIZ|TERMINAD|CONCLUID|RESUELT|NO\s*VIG/.test(s)) return 'inactive';
   if (/ACTIV|VIGENT|EN\s*CURSO|PROGRAM|CONFIRM|AUTORIZ|APROBAD|PENDIENT|SOLICIT|ASIGNAD|INICIAD/.test(s)) return 'active';
@@ -12330,8 +12569,8 @@ function grObraHeight(o) {
 }
 
 function grObraVigente(o) {
-  if (o && typeof o.estado !== 'string') console.error('[GRÚAS][DEBUG] OBRA.ESTADO con tipo inesperado', {value:o.estado,type:typeof o.estado,isArray:Array.isArray(o.estado),obra:o,stack:new Error().stack});
-  const st = norm(o.estado || '');
+  if (o && typeof o.estado !== 'string') console.error('[GRÚAS][DEBUG] OBRA.ESTADO con tipo inesperado', {tipo:typeof o.estado});
+  const st = norm(String(o.estado || ''));
   if (/ANUL|CANCEL|BAJA|RECHAZ|SUSPEND|FINALIZ|TERMINAD|CONCLUID|RESUELT/.test(st)) return false;
   return true;
 }
@@ -12357,9 +12596,12 @@ function grConflictText(level) {
 }
 
 function grAnalyzeConflicts(g) {
-  const result = { level:null, matches:[], high:0, medium:0, low:0 };
-  if (!Array.isArray(allObras) || !allObras.length) return result;
-  if (grStatusTier(g.estado) === 'inactive') return result;
+  const result = { level:null, matches:[], high:0, medium:0, low:0, contextuales:0 };
+  const day = grDateKey(g.dia);
+  if (!day || grStatusTier(g.estado) === 'inactive') return result;
+  const works = obrasParaConflictos
+    ? obrasParaConflictos.filter(({from,to})=>from<=day&&day<=to).map(({obra})=>obra)
+    : allObras.filter(obra=>obWithinCivilDay(obra,day));
 
   const gs = grStreetKey(g.calle);
   const ge1 = grStreetKey(g.entrecalle1);
@@ -12367,7 +12609,7 @@ function grAnalyzeConflicts(g) {
   const gTerms = new Set([gs,ge1,ge2].filter(Boolean));
   const gh = grHeightNumber(g.altura);
 
-  for (const o of allObras) {
+  for (const o of works) {
     if (!grObraVigente(o)) continue;
     const os = grStreetKey(o.calle);
     if (!os) continue;
@@ -12380,8 +12622,11 @@ function grAnalyzeConflicts(g) {
     let reason = '';
     let distance = null;
 
-    if (g.lat != null && g.lng != null && o.lat != null && o.lng != null) {
-      distance = grDistanceMeters(g.lat,g.lng,o.lat,o.lng);
+    const hasCoordinates = grHasValidCoordinates(g)&&grHasValidCoordinates(o);
+    const verified = g._geoUnverified!==true && o._geoUnverified!==true;
+    const proximity = hasCoordinates ? grDistanceMeters(g.lat,g.lng,o.lat,o.lng) : null;
+    if (verified && proximity!==null) {
+      distance = proximity;
       if (distance <= 60) { level = 'high'; reason = 'Muy próxima geográficamente'; }
       else if (distance <= 150) { level = 'medium'; reason = 'Proximidad geográfica'; }
       else if (distance <= 300) { level = 'low'; reason = 'Obra vigente cercana'; }
@@ -12402,7 +12647,10 @@ function grAnalyzeConflicts(g) {
       }
     }
 
-    if (!level) continue;
+    if (!level) {
+      if (!verified && proximity!==null && proximity<=300) result.contextuales++;
+      continue;
+    }
     const item = {
       level, reason, obra:o,
       distance: distance != null ? Math.round(distance) : null,
@@ -12586,13 +12834,18 @@ function grDetailItem(label, value, strong=false) {
 
 function grBuildIntel(g) {
   const intel = grIntel(g);
+  const context = intel.contextuales
+    ? `<div class="gr-detail-intel-item">${intel.contextuales} cercanías aproximadas · sin prioridad asignada.</div>` : '';
   if (!intel.level) {
-    return `<div class="gr-detail-intel low"><div class="gr-detail-intel-title">INTELIGENCIA OPERATIVA</div><div class="gr-detail-intel-item">✓ Sin coincidencias relevantes con obras vigentes detectadas.</div></div>`;
+    const conclusion = !grDateKey(g.dia) ? 'Día operativo sin confirmar. No se pudo evaluar el cruce.'
+      : obrasParaConflictos===null ? 'En espera de una lectura válida de Obras.'
+      : '✓ Sin coincidencias relevantes con obras vigentes en el día de la grúa.';
+    return `<div class="gr-detail-intel low"><div class="gr-detail-intel-title">INTELIGENCIA OPERATIVA</div><div class="gr-detail-intel-item">${conclusion}</div>${context}</div>`;
   }
   const top = intel.matches.slice(0,3);
   return `<div class="gr-detail-intel ${intel.level}">
     <div class="gr-detail-intel-title">${uiIcon('warning',true)}${grEsc(grConflictText(intel.level))}</div>
-    ${top.map(x => `<div class="gr-detail-intel-item"><b>${grEsc(x.reason)}</b> · ${grEsc(x.location || 'Obra vigente')}${x.distance != null ? ` · ${x.distance} m` : ''}</div>`).join('')}
+    ${top.map(x => `<div class="gr-detail-intel-item"><b>${grEsc(x.reason)}</b> · ${grEsc(x.location || 'Obra vigente')}${x.distance != null ? ` · ${x.distance} m` : ''}</div>`).join('')}${context}
   </div>`;
 }
 
@@ -12857,9 +13110,7 @@ function updateGruasMap() {
           current.set(idx, marker);
         }
       } catch(e) {
-        console.error('[GRÚAS][MAPA] Registro problemático', {
-          id:g._idx,direccion:grAddress(g),lat:g.lat,lng:g.lng,error:e
-        });
+        console.error('[GRÚAS][MAPA] Registro problemático');
       }
       return;
     }
@@ -12924,7 +13175,8 @@ function toggleGruasMapLayer(active) {
 function grBuildConflictObraPopup(o, match) {
   const ubicacion = obLocacion(o) || 'Sin ubicación';
   const inicio = o?.inicio ? grDateLabel(o.inicio) : 'Sin dato';
-  const fin = o?.fin ? grDateLabel(o.fin) : 'Sin dato';
+  const finEfectivo = o && obEffectiveEnd(o);
+  const fin = finEfectivo ? grDateLabel(finEfectivo) : 'Sin dato';
   const tenor = o?.tenor || 'Sin dato';
   const motivo = match?.reason || grConflictText(match?.level) || 'Coincidencia operativa';
   const distancia = match?.distance != null ? ` · ${match.distance} m` : '';
@@ -12975,7 +13227,7 @@ function grShowConflicts(idx) {
   const g = allGruas.find(x => x._idx === Number(idx));
   if (!g || !grMap) return;
   if (!grHasValidCoordinates(g)) {
-    console.warn('[GRÚAS] No se pueden mostrar conflictos: la grúa no tiene coordenadas', {id:idx,direccion:grAddress(g)});
+    console.warn('[GRÚAS] No se pueden mostrar conflictos: la grúa no tiene coordenadas');
     return;
   }
   grConflictSelectedIdx = Number(idx);
@@ -12986,36 +13238,24 @@ function grShowConflicts(idx) {
 }
 
 function grGeoAudit() {
-  const targets = ['AGUERO 581','ANTARTIDA ARGENTINA AV. 1455','SANTA FE AV. 1146','BELGRANO 2020',"O'HIGGINS 3321"];
-  console.group('[GRUA GEO AUDIT]');
-  console.log('Cache total:', Object.keys(geoCache).length);
-
-  const targetRows = allGruas.filter(g => targets.some(t => grAddress(g).toUpperCase() === t.toUpperCase()));
-  targetRows.forEach(g => {
-    const queries = grGeoQueries(g);
-    console.log('[GRUA GEO]', {
-      direccion: grAddress(g),
-      lat: grHasValidCoordinates(g) ? Number(g.lat) : null,
-      lng: grHasValidCoordinates(g) ? Number(g.lng) : null,
-      idx: g._idx,
-      queries,
-      geoSource: g._geoSource || null,
-      geoError: !!g._geoError
-    });
-  });
-
   const groups = new Map();
-  allGruas.forEach(g => {
-    if(!grHasValidCoordinates(g)) return;
-    const lat=Number(g.lat), lng=Number(g.lng);
-    const key=`${lat.toFixed(7)},${lng.toFixed(7)}`;
-    if(!groups.has(key)) groups.set(key,[]);
-    groups.get(key).push({idx:g._idx,direccion:grAddress(g),lat,lng,source:g._geoSource||null});
-  });
-  const duplicates=[...groups.entries()].filter(([,rows])=>rows.length>1);
-  console.log('[GRUA GEO AUDIT] Coordenadas únicas:', groups.size, '· coordenadas duplicadas:', duplicates.length);
-  duplicates.forEach(([coord,rows])=>console.warn('[GRUA GEO DUPLICADA]', {coord, cantidad:rows.length, gruas:rows}));
-  console.groupEnd();
+  let ubicadas = 0, ubicacionesNoVerificadas = 0, errores = 0;
+  for (const g of allGruas) {
+    if (g._geoError) errores++;
+    if (!grHasValidCoordinates(g)) continue;
+    ubicadas++;
+    if (g._geoUnverified === true) ubicacionesNoVerificadas++;
+    const key = Number(g.lat).toFixed(7) + ',' + Number(g.lng).toFixed(7);
+    groups.set(key, (groups.get(key)||0)+1);
+  }
+  const duplicates = [...groups.values()].filter(count=>count>1);
+  const summary = {
+    total:allGruas.length, ubicadas, sinUbicacion:allGruas.length-ubicadas, ubicacionesNoVerificadas, errores,
+    entradasCache:Object.keys(geoCache).length, ubicacionesDistintas:groups.size,
+    gruposDuplicados:duplicates.length, registrosEnGruposDuplicados:duplicates.reduce((total,count)=>total+count,0),
+  };
+  console.log('[Grúas] Auditoría de geocodificación', summary);
+  return summary;
 }
 
 function grHasValidCoordinates(g) {
@@ -13025,298 +13265,82 @@ function grHasValidCoordinates(g) {
 }
 
 async function grGeocodePending() {
-  if (isGrGeocoding) {
-    console.warn('[GRUA GEO QUEUE] EJECUCION OMITIDA: ya existe una geocodificación activa', {
-      totalDataset: allGruas.length
-    });
-    return;
-  }
+  if (isGrGeocoding) return;
   const records=allGruas;
   isGrGeocoding = true;
   try {
-
-    // AUDITORÍA EXCLUSIVA DE LA COLA.
-    // No modifica el criterio de selección ni el tamaño del lote: solamente
-    // registra qué entra, qué queda fuera y cuándo se procesa.
     const BATCH_SIZE = 4;
-    const AUDIT_TARGETS = new Set([
-      'AGUERO 581',
-      'ANTARTIDA ARGENTINA AV. 1455',
-      'SANTA FE AV. 1146',
-      'BELGRANO 2020',
-      "O'HIGGINS 3321"
-    ]);
-    const normAuditAddress = g => String(grAddress(g) || '')
-      .replace(/\s+/g, ' ').trim().toUpperCase();
-    const isAuditTarget = g => AUDIT_TARGETS.has(normAuditAddress(g));
-    const visibleAtQueueBuild = grFilteredList();
-    const visibleSet = new Set(visibleAtQueueBuild.map(g => g._idx));
+    const visible = grFilteredList();
+    const visibleSet = new Set(visible.map(g=>g._idx));
 
-    console.group('[GRUA GEO QUEUE] AUDITORIA grGeocodePending()');
-    console.log('[GRUA GEO QUEUE] CONFIGURACION', {
-      totalDataset: allGruas.length,
-      batchSize: BATCH_SIZE,
-      limiteMaximoPorCiclo: 'NO HAY LIMIT / recorre pending completo',
-      visibleInicial: visibleAtQueueBuild.length,
-      visibleIndices: visibleAtQueueBuild.map(g => g._idx),
-      visibleTargets: visibleAtQueueBuild.filter(isAuditTarget).map(g => ({
-        id:g._idx, direccion:grAddress(g), lat:g.lat, lng:g.lng
-      }))
-    });
-
-    // Este bloque solamente normaliza el estado pendiente; NO crea coordenadas.
-    allGruas.forEach(g => {
+    // Normalizar pendientes y conservar la prioridad de las grúas visibles.
+    records.forEach(g => {
       if (grHasValidCoordinates(g)) return;
       g.lat = null;
       g.lng = null;
       g._geoError = false;
       g._geoSource = 'pendiente';
     });
-
-    // La vista activa tiene prioridad absoluta: las grúas que el usuario está
-    // viendo deben geocodificarse antes que el resto del dataset.
-    // No se descarta ninguna pendiente y no se modifica el geocoder.
-    const pendingAll = allGruas.filter(g => !grHasValidCoordinates(g));
-    const pendingVisible = pendingAll.filter(g => visibleSet.has(g._idx));
-    const pendingRest = pendingAll.filter(g => !visibleSet.has(g._idx));
-    const pending = pendingVisible.concat(pendingRest);
-    const totalBatches = Math.ceil(pending.length / BATCH_SIZE);
-
-    console.log('[GRUA GEO QUEUE] COLA CONSTRUIDA', {
-      pendingTotal: pending.length,
-      totalBatches,
-      batchSize: BATCH_SIZE,
-      limitePorCiclo: 'NINGUNO',
-      visiblesEnCola: pendingVisible.length,
-      visiblesFueraDeCola: visibleAtQueueBuild.filter(g => !pendingVisible.some(p => p._idx === g._idx)).length,
-      prioridad: 'visibles actuales primero'
-    });
-
-    // Log obligatorio para cada registro que entra a la cola, con posición real.
-    pending.forEach((g, queuePos) => {
-      console.log('[GRUA GEO QUEUE]', {
-        id: g._idx,
-        direccion: grAddress(g),
-        posicionEnCola: queuePos + 1,
-        totalCola: pending.length,
-        batch: Math.floor(queuePos / BATCH_SIZE) + 1,
-        visible: visibleSet.has(g._idx),
-        latActual: g.lat,
-        lngActual: g.lng
-      });
-    });
-
-    // AUDITORIA OBLIGATORIA DE LAS 36 VISIBLES:
-    // Registrar TODAS las visibles, no solamente las direcciones de prueba.
-    visibleAtQueueBuild.forEach(g => {
-      const pos = pending.findIndex(p => p._idx === g._idx);
-      let motivo = 'entra en cola pendiente';
-      if (pos < 0) {
-        if (grHasValidCoordinates(g)) motivo = 'NO entra: ya posee coordenadas válidas';
-        else motivo = 'NO entra: excluida de pending pese a no tener coordenadas válidas';
-      } else if (pos >= BATCH_SIZE) {
-        motivo = `entra en cola, pero no está en los primeros ${BATCH_SIZE} registros`;
-      } else {
-        motivo = 'entra en el primer lote';
-      }
-
-      console.log('[GRUA GEO QUEUE]', {
-        id: g._idx,
-        direccion: grAddress(g),
-        indice: allGruas.findIndex(x => x._idx === g._idx),
-        enCola: pos >= 0,
-        posicionEnCola: pos >= 0 ? pos + 1 : null,
-        batch: pos >= 0 ? Math.floor(pos / BATCH_SIZE) + 1 : null,
-        motivo,
-        lat: g.lat,
-        lng: g.lng
-      });
-    });
-
-    // Los objetivos solicitados reciben además un diagnóstico explícito.
-    allGruas.filter(isAuditTarget).forEach(g => {
-      const pos = pending.findIndex(p => p._idx === g._idx);
-      if (pos >= 0) {
-        console.log('[GRUA GEO QUEUE] TARGET EN COLA', {
-          id:g._idx,
-          direccion:grAddress(g),
-          posicionEnCola:pos + 1,
-          batch:Math.floor(pos / BATCH_SIZE) + 1,
-          visible:visibleSet.has(g._idx),
-          lat:g.lat,
-          lng:g.lng
-        });
-      } else {
-        let motivo = 'ya posee coordenadas válidas';
-        if (!grHasValidCoordinates(g)) motivo = 'excluida por un criterio no esperado; revisar construcción de pending';
-        console.warn('[GRUA GEO SKIPPED]', {
-          id:g._idx,
-          direccion:grAddress(g),
-          motivo,
-          visible:visibleSet.has(g._idx),
-          lat:g.lat,
-          lng:g.lng,
-          geoError:g._geoError,
-          geoSource:g._geoSource
-        });
-      }
-    });
-
-    console.log('[GRUA GEO QUEUE] RENDER INICIAL', {
-      momento: 'antes de comenzar el primer lote',
-      procesadas: 0,
-      visiblesConCoordenadas: visibleAtQueueBuild.filter(grHasValidCoordinates).length,
-      visiblesSinCoordenadas: visibleAtQueueBuild.filter(g => !grHasValidCoordinates(g)).length,
-      primeraPosicionVisibleEnCola: pendingVisible.length ? 1 : null,
-      ultimaPosicionVisibleEnCola: pendingVisible.length || null
+    const pendingAll = records.filter(g=>!grHasValidCoordinates(g));
+    const pendingVisible = pendingAll.filter(g=>visibleSet.has(g._idx));
+    const pending = pendingVisible.concat(pendingAll.filter(g=>!visibleSet.has(g._idx)));
+    const failures = {sinDireccion:0, sinResultado:0, coordenadasInvalidas:0, excepciones:0};
+    console.log('[Grúas] Cola de geocodificación', {
+      total:records.length, visibles:visible.length, pendientes:pending.length, pendientesVisibles:pendingVisible.length,
+      lotes:Math.ceil(pending.length/BATCH_SIZE),
     });
     renderGruas();
 
     let processed = 0;
     for (let i = 0; i < pending.length; i += BATCH_SIZE) {
-      const batch = pending.slice(i, i + BATCH_SIZE);
-      const batchNumber = Math.floor(i / BATCH_SIZE) + 1;
-
-      console.log('[GRUA GEO QUEUE] BATCH INICIO', {
-        batch:batchNumber,
-        totalBatches,
-        posicionInicio:i + 1,
-        posicionFin:i + batch.length,
-        size:batch.length,
-        ids:batch.map(g=>g._idx),
-        direcciones:batch.map(g=>grAddress(g)),
-        visibles:batch.filter(g=>visibleSet.has(g._idx)).map(g=>({id:g._idx,direccion:grAddress(g)}))
-      });
-
-      if(records!==allGruas)break;
+      const batch = pending.slice(i,i+BATCH_SIZE);
+      if (records!==allGruas) break;
       await Promise.all(batch.map(async g => {
         try {
-          const queries = grGeoQueries(g);
-          if (!queries.length) {
+          if (!grGeoQueries(g).length) {
             g._geoError = true;
             g._geoSource = 'sin_direccion';
-            console.warn('[GRUA GEO SKIPPED]', {
-              id:g._idx,
-              direccion:grAddress(g),
-              motivo:'sin consultas de geocodificación generadas por grGeoQueries()',
-              posicionEnCola:pending.findIndex(x=>x._idx===g._idx)+1,
-              visible:visibleSet.has(g._idx)
-            });
+            failures.sinDireccion++;
             return;
           }
-
           const result = await grGeocodeCandidates(g,()=>records===allGruas);
-          if(records!==allGruas)return;
+          if (records!==allGruas) return;
           if (result) {
-            if(!grHasValidCoordinates(g))geoApply(g,result);
+            if (!grHasValidCoordinates(g)) geoApply(g,result);
             g._geoError = !grHasValidCoordinates(g);
-            g._geoSource = `${result.c1}|${result.c2}`;
-            console.log('[GRUA GEO QUEUE] RESULTADO', {
-              id:g._idx,
-              direccion:grAddress(g),
-              posicionEnCola:pending.findIndex(x=>x._idx===g._idx)+1,
-              visible:visibleSet.has(g._idx),
-              lat:g.lat,
-              lng:g.lng,
-              valido:grHasValidCoordinates(g)
-            });
+            g._geoSource = result.c1+'|'+result.c2;
+            if (g._geoError) failures.coordenadasInvalidas++;
           } else {
             g._geoError = true;
             g._geoSource = 'sin_resultado';
-            console.warn('[GRUA GEO SKIPPED]', {
-              id:g._idx,
-              direccion:grAddress(g),
-              motivo:'grGeocodeCandidates() devolvió null',
-              posicionEnCola:pending.findIndex(x=>x._idx===g._idx)+1,
-              visible:visibleSet.has(g._idx),
-              queries
-            });
+            failures.sinResultado++;
           }
         } catch (e) {
-          if(records!==allGruas || grHasValidCoordinates(g))return;
+          if (records!==allGruas || grHasValidCoordinates(g)) return;
           g._geoError = true;
           g._geoSource = 'exception';
-          console.error('[GRUA GEO SKIPPED]', {
-            id:g._idx,
-            direccion:grAddress(g),
-            motivo:'exception durante el procesamiento de la grúa',
-            posicionEnCola:pending.findIndex(x=>x._idx===g._idx)+1,
-            visible:visibleSet.has(g._idx),
-            error:e?.message,
-            stack:e?.stack
-          });
+          failures.excepciones++;
         }
       }));
-
       processed += batch.length;
       saveGeo();
-      if(records!==allGruas)return;
+      if (records!==allGruas) return;
 
-      const geoCount = allGruas.filter(grHasValidCoordinates).length;
-      const visibleNow = grFilteredList();
-      const visiblePending = visibleNow.filter(g=>!grHasValidCoordinates(g));
-
-      console.log('[GRUA GEO QUEUE] BATCH FIN', {
-        batch:batchNumber,
-        totalBatches,
-        procesadasEnEsteCiclo:processed,
-        restantesEnCola:pending.length-processed,
-        geocodificadasTotal:geoCount,
-        datasetTotal:allGruas.length,
-        visiblesActuales:visibleNow.length,
-        visiblesGeocodificadas:visibleNow.filter(grHasValidCoordinates).length,
-        visiblesPendientes:visiblePending.length,
-        visiblesPendientesDetalle:visiblePending.map(g=>({id:g._idx,direccion:grAddress(g),lat:g.lat,lng:g.lng,posicionEnCola:pending.findIndex(x=>x._idx===g._idx)+1}))
-      });
-
-      // No reconstruir las cards durante cada lote: eso reemplaza el DOM bajo el mouse
-      // y provoca el parpadeo del cursor/hover. Actualizamos sólo el mapa.
+      // Actualizar solo el mapa durante los lotes para mantener las cards y el foco.
       grIntelVersion++;
       updateGruasMap();
-      await new Promise(r => setTimeout(r, 100));
+      await new Promise(resolve=>setTimeout(resolve,100));
     }
-
-    if(records!==allGruas)return;
-    const finalGeo = allGruas.filter(grHasValidCoordinates).length;
-    const finalPending = allGruas.filter(g=>!grHasValidCoordinates(g));
-    const visibleNotProcessed = visibleAtQueueBuild.filter(g => {
-      const pos = pending.findIndex(x => x._idx === g._idx);
-      return pos >= processed;
-    });
-    console.log('[GRUA GEO QUEUE] FINAL', {
-      totalDataset:allGruas.length,
-      totalEnCola:pending.length,
-      procesadas:processed,
-      geocodificadas:finalGeo,
-      pendientesFinales:finalPending.length,
-      pendientesVisibles:finalPending.filter(g=>visibleSet.has(g._idx)).map(g=>({id:g._idx,direccion:grAddress(g),lat:g.lat,lng:g.lng,posicionEnCola:pending.findIndex(x=>x._idx===g._idx)+1})),
-      visiblesNoProcesadas:visibleNotProcessed.map(g=>({id:g._idx,direccion:grAddress(g),posicionEnCola:pending.findIndex(x=>x._idx===g._idx)+1})),
-      limiteDetectado:'ninguno en grGeocodePending(); si el proceso termina antes de pending.length, revisar excepción/abort/segunda invocación'
-    });
-
-    allGruas.filter(isAuditTarget).forEach(g => {
-      console.log('[GRUA GEO QUEUE] TARGET FINAL', {
-        id:g._idx,
-        direccion:grAddress(g),
-        lat:g.lat,
-        lng:g.lng,
-        valido:grHasValidCoordinates(g),
-        geoError:g._geoError,
-        geoSource:g._geoSource,
-        posicionEnCola:pending.findIndex(x=>x._idx===g._idx)+1,
-        visible:visibleSet.has(g._idx)
-      });
+    if (records!==allGruas) return;
+    const ubicadas = records.filter(grHasValidCoordinates).length;
+    console.log('[Grúas] Resultado de geocodificación', {
+      procesadas:processed, ubicadas, sinUbicacion:records.length-ubicadas, ...failures,
     });
   } catch (e) {
-    console.error('[GRUA GEO QUEUE] EJECUCION INTERRUMPIDA', {
-      error:e?.message,
-      stack:e?.stack
-    });
+    console.error('[Grúas] Se interrumpió la cola de geocodificación.');
   } finally {
     isGrGeocoding = false;
-    console.log('[GRUA GEO QUEUE] ESTADO FINAL isGrGeocoding=false');
-    console.groupEnd();
-    if(records!==allGruas)grGeocodePending();
+    if (records!==allGruas) grGeocodePending();
   }
 }
 
@@ -13334,10 +13358,9 @@ async function grEnsureObrasIntelligence() {
   try {
     await cargarObras();
     grIntelVersion++;
-    console.log('[GRUA GEO][POST-BATCH]', allGruas.map(g => ({idx:g._idx, direccion:grAddress(g), lat:g.lat, lng:g.lng})));
     renderGruas();
   } catch(e) {
-    console.warn('[Grúas] No se pudieron cargar las obras para inteligencia operativa:',e);
+    console.warn('[Grúas] No se pudieron cargar las obras para inteligencia operativa:');
   } finally { grObrasIntelLoading=false; }
 }
 
@@ -13370,7 +13393,6 @@ async function cargarGruas() {
     read.failed = false;
     published = true;
     console.log('[Grúas] Grúas cargadas:', allGruas.length);
-    console.log('[Grúas] Ejemplos de direcciones:', allGruas.slice(0,5).map(g=>grGeoQuery(g).c1));
     grOpenDetail=null;grIntelVersion++;grPopulateSelects();
     const grScopeEl=document.getElementById('gr-scope'); if(grScopeEl) grScopeEl.value='cycle';
     const grHorizonEl=document.getElementById('gr-horizon'); if(grHorizonEl) grHorizonEl.value='7d';
@@ -13384,7 +13406,7 @@ async function cargarGruas() {
     if (!published) read.failed = true;
     if(ts)ts.textContent=`Error: ${e.message}`;updateFooter('gruas','error');
     const scroll=document.getElementById('gr-list-scroll');if(scroll)scroll.innerHTML='<div class="gr-empty"><span>No se pudieron cargar las grúas</span></div>';
-    console.error('[Grúas] Error cargando datos:',e);
+    console.error('[Grúas] Error cargando datos:');
   }
 }
 
@@ -13403,11 +13425,23 @@ let colDatePreset = 'today';
 
 // Convierte fecha del CSV (DD/MM/YYYY o YYYY-MM-DD) a clave comparable YYYY-MM-DD
 function colDateKey(s) {
-  if (!s) return null;
-  const m = String(s).match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})/);
-  if (m) return `${m[3]}-${m[2].padStart(2,'0')}-${m[1].padStart(2,'0')}`;
-  if (/^\d{4}-\d{2}-\d{2}/.test(s)) return String(s).slice(0, 10);
-  return null;
+  return operationalDateKey(s) || null;
+}
+
+function solicitudEstado(value) {
+  switch (normH(value ?? '')) {
+    case 'SI': case 'RESUELTO': case 'RESUELTA': return 'resuelta';
+    case 'NO': case 'NO RESUELTO': case 'NO RESUELTA': case 'PENDIENTE': case '': return 'pendiente';
+    // Las señales de cierre que ya excluía Radar no certifican resolución.
+    case 'S': case 'TRUE': case '1':
+    case 'FINALIZADO': case 'FINALIZADA': case 'CERRADO': case 'CERRADA':
+    case 'CANCELADO': case 'CANCELADA': case 'ANULADO': case 'ANULADA': return 'cerrada';
+    default: return 'indeterminada';
+  }
+}
+
+function solicitudEstadoLabel(state) {
+  return {resuelta:'Resuelta',pendiente:'Pendiente',cerrada:'Cerrada',indeterminada:'Estado sin confirmar'}[state];
 }
 
 function colScopeLabel() {
@@ -13446,8 +13480,9 @@ function colEsc(s) {
 }
 
 function colAccentColor(c) {
-  if ((c.resuelto || '').toUpperCase() === 'SI') return '#22c55e';
-  if ((c.resuelto || '').toUpperCase() === 'NO') return '#f97316';
+  const state=solicitudEstado(c.resuelto);
+  if (state==='resuelta') return '#22c55e';
+  if (state==='pendiente') return '#f97316';
   return '#6b7280';
 }
 
@@ -13456,22 +13491,26 @@ function colFilteredList() {
   const linea    = document.getElementById('col-sel-linea')?.value   || '';
   const motivo   = document.getElementById('col-sel-motivo')?.value  || '';
   const area     = document.getElementById('col-sel-area')?.value    || '';
-  const resuelto = document.getElementById('col-sel-resuelto')?.value|| '';
+  const filterState = document.getElementById('col-sel-resuelto')?.value|| '';
+  const resuelto = filterState==='SI' ? 'resuelta' : filterState==='NO' ? 'pendiente' : filterState;
   const com      = document.getElementById('col-sel-com')?.value     || '';
   const recons   = document.getElementById('col-sel-recons')?.value  || '';
 
   // Pre-computar umbrales de fecha una sola vez fuera del loop
   let dateFrom = null, dateTo = null;
   if (colDatePreset !== 'all') {
-    const todayISO = new Date().toISOString().slice(0, 10);
-    const offset   = n => { const d = new Date(); d.setDate(d.getDate() - n); return d.toISOString().slice(0, 10); };
+    const todayISO = civilDay(buenosAiresCivil());
+    const offset = n=>civilDayOffset(todayISO,-n);
     if      (colDatePreset === 'today')     { dateFrom = todayISO;   dateTo = todayISO; }
     else if (colDatePreset === 'yesterday') { dateFrom = offset(1);  dateTo = offset(1); }
     else if (colDatePreset === '7d')        { dateFrom = offset(6);  dateTo = todayISO; }
     else if (colDatePreset === '30d')       { dateFrom = offset(29); dateTo = todayISO; }
     else if (colDatePreset === 'custom')    {
-      dateFrom = document.getElementById('col-date-from')?.value || null;
-      dateTo   = document.getElementById('col-date-to')?.value   || null;
+      const from = document.getElementById('col-date-from')?.value;
+      const to = document.getElementById('col-date-to')?.value;
+      dateFrom = colDateKey(from);
+      dateTo = colDateKey(to);
+      if ((from&&!dateFrom)||(to&&!dateTo)) return [];
     }
   }
 
@@ -13483,7 +13522,7 @@ function colFilteredList() {
     if (linea    && c.linea    !== linea)    return false;
     if (motivo   && c.motivo   !== motivo)   return false;
     if (area     && c.area     !== area)     return false;
-    if (resuelto && (c.resuelto||'').toUpperCase() !== resuelto) return false;
+    if (resuelto && solicitudEstado(c.resuelto)!==resuelto) return false;
     if (com      && (c.comunicado||'').toUpperCase() !== com)    return false;
     if (recons === 'si'  && !c.reconsulta) return false;
     if (recons === 'no'  &&  c.reconsulta) return false;
@@ -13513,8 +13552,9 @@ function colPopulateSelects() {
 function renderColectivosStats() {
   const list    = colFilteredList();
   const total   = list.length;
-  const pend    = list.filter(c => (c.resuelto||'').toUpperCase() !== 'SI').length;
-  const res     = list.filter(c => (c.resuelto||'').toUpperCase() === 'SI').length;
+  const states  = list.map(c=>solicitudEstado(c.resuelto));
+  const pend    = states.filter(state=>state==='pendiente').length;
+  const res     = states.filter(state=>state==='resuelta').length;
   const recons  = list.filter(c => !!c.reconsulta).length;
   const com     = list.filter(c => (c.comunicado||'').toUpperCase() === 'SI').length;
   animateKPI('col-stat-total',  total);
@@ -13544,10 +13584,10 @@ function renderColectivosList() {
   let html = '';
   for (const c of list) {
     const color   = colAccentColor(c);
-    const resuelto = (c.resuelto||'').toUpperCase();
-    const resBadge = resuelto === 'SI'
+    const resuelto = solicitudEstado(c.resuelto);
+    const resBadge = resuelto === 'resuelta'
       ? `<span class="col-badge col-badge-resuelto">✓ RESUELTO</span>`
-      : `<span class="col-badge col-badge-pendiente">PENDIENTE</span>`;
+      : `<span class="col-badge${resuelto==='pendiente'?' col-badge-pendiente':''}">${solicitudEstadoLabel(resuelto).toUpperCase()}</span>`;
     const reconsBadge = c.reconsulta
       ? `<span class="col-badge col-badge-recons">${uiIcon('back',true)}RECONSULTA</span>` : '';
     const comBadge = (c.comunicado||'').toUpperCase() === 'SI'
@@ -13592,7 +13632,7 @@ function _colBuildPopup(c) {
     ${c.area   ? `<div style="color:#888;font-size:10px;margin-bottom:2px"><b style="color:#aaa">Área:</b> ${colEsc(c.area)}</div>` : ''}
     ${c.fecha  ? `<div style="color:#888;font-size:10px;margin-bottom:2px"><b style="color:#aaa">Fecha:</b> ${colEsc(c.fecha)}</div>` : ''}
     ${c.tResp  ? `<div style="color:#888;font-size:10px;margin-bottom:2px"><b style="color:#aaa">T. resp.:</b> ${colEsc(c.tResp)}</div>` : ''}
-    <div style="color:#888;font-size:10px;margin-bottom:2px"><b style="color:#aaa">Estado:</b> <span style="color:${color}">${colEsc(c.resuelto||'—')}</span></div>
+    <div style="color:#888;font-size:10px;margin-bottom:2px"><b style="color:#aaa">Estado:</b> <span style="color:${color}">${solicitudEstadoLabel(solicitudEstado(c.resuelto))}</span>${c.resuelto?` · ${colEsc(c.resuelto)}`:''}</div>
     ${c.descripcion ? `<div style="color:#666;font-size:9px;margin-top:4px;line-height:1.4">${colEsc(c.descripcion.slice(0,120))}</div>` : ''}
   </div>`;
 }
@@ -13600,7 +13640,7 @@ function _colBuildPopup(c) {
 // ── Marker completo (≤ COL_THRESHOLD_SAFETY) ─
 function _colBuildMarker(c) {
   const color   = colAccentColor(c);
-  const glyphName   = (c.resuelto||'').toUpperCase() === 'SI' ? 'check' : 'bus';
+  const glyphName   = solicitudEstado(c.resuelto)==='resuelta' ? 'check' : 'bus';
   const icon    = L.divIcon({
     className: '',
     iconSize: [22, 22], iconAnchor: [11, 11],
@@ -13878,7 +13918,7 @@ async function colGeocodePending() {
       const {c1,c2}=colGeoQuery(c);
       if(!c1 && !String(c.geolocalizacion||'').trim()){tel.noAddress++;continue;}
       const query=geoQuery(c1,c2);
-      const cached=geoCache[query.key];
+      const cached=geoCacheEntry(query.key);
       if(cached && !isInsideCABA(cached.lat,cached.lng)){
         delete geoCache[query.key];
         geoCacheDirty=true;
@@ -14813,53 +14853,43 @@ async function generarEsquemaOperativo() {
   saveGeo();
 }
 
-async function esquemaTileImage(url) {
-  // Primer intento: cargar el tile como lo hace Leaflet, usando CORS anónimo.
-  // Si el servidor lo permite, el tile puede entrar al canvas sin contaminarlo.
-  try {
-    const img = await new Promise(resolve => {
-      const el = new Image();
-      el.crossOrigin = 'anonymous';
-      el.onload = () => resolve(el);
-      el.onerror = () => resolve(null);
-      el.src = url;
-    });
-    if (img && img.complete && img.naturalWidth > 0) {
-      // Verificar que realmente podamos leer sus píxeles antes de usarlo.
-      const probe = document.createElement('canvas');
-      probe.width = probe.height = 2;
-      const pctx = probe.getContext('2d');
-      pctx.drawImage(img, 0, 0, 2, 2);
-      try {
-        pctx.getImageData(0, 0, 1, 1);
-        return img;
-      } catch(e) {
-        // Canvas contaminado por CORS: este tile no es exportable.
-      }
-    }
-  } catch(e) {}
-
-  // Segundo intento: fetch CORS, por si el proveedor permite lectura pero
-  // el navegador no aceptó la carga directa anterior.
-  try {
-    const r = await fetch(url, {mode:'cors', credentials:'omit', cache:'force-cache'});
-    if(!r.ok) return null;
-    const blob = await r.blob();
-    return await new Promise(resolve => {
-      const img = new Image();
-      img.onload = () => {
-        try { URL.revokeObjectURL(img.src); } catch(e) {}
-        resolve(img);
+async function esquemaTileImage(url, signal) {
+  function load(src, cors) {
+    return new Promise(resolve=>{
+      if(signal.aborted){resolve(null);return;}
+      const image=new Image();
+      const finish=value=>{
+        image.onload=image.onerror=null;
+        signal.removeEventListener('abort',cancel);
+        resolve(value);
       };
-      img.onerror = () => {
-        try { URL.revokeObjectURL(img.src); } catch(e) {}
-        resolve(null);
-      };
-      img.src = URL.createObjectURL(blob);
+      const cancel=()=>{finish(null);image.removeAttribute('src');};
+      image.onload=()=>finish(image.naturalWidth>0?image:null);
+      image.onerror=()=>finish(null);
+      signal.addEventListener('abort',cancel,{once:true});
+      if(cors)image.crossOrigin='anonymous';
+      image.src=src;
     });
-  } catch(e) {
-    return null;
   }
+  try {
+    const img=await load(url,true);
+    if(img){
+      const probe=document.createElement('canvas');
+      probe.width=probe.height=1;
+      const pctx=probe.getContext('2d');
+      pctx.drawImage(img,0,0,1,1);
+      pctx.getImageData(0,0,1,1);
+      return img;
+    }
+  }catch(_e){}
+  if(signal.aborted)return null;
+  try {
+    const response=await fetch(url,{mode:'cors',credentials:'omit',cache:'force-cache',signal});
+    if(!response.ok)return null;
+    const objectUrl=URL.createObjectURL(await response.blob());
+    try{return await load(objectUrl,false);}
+    finally{URL.revokeObjectURL(objectUrl);}
+  }catch(_e){return null;}
 }
 
 function esquemaTileUrl(template,z,x,y) {
@@ -14867,104 +14897,70 @@ function esquemaTileUrl(template,z,x,y) {
   return template.replace('{z}',z).replace('{x}',xx).replace('{y}',y).replace('{s}', ['a','b','c','d'][Math.abs(x+y)%4]).replace('{r}','');
 }
 
-async function copiarEsquemaOperativo() {
-  if(!esquemaMap) return;
-  const status=document.getElementById('esquema-status');
-  const mapEl=document.getElementById('esquema-map');
-  if(!mapEl) return;
+function esquemaExportSnapshot(map) {
+  const size=map.getSize(), zoom=map.getZoom(), bounds=map.getPixelBounds();
+  const id=map._leaflet_id;
+  const base=baseLayers[id], labels=labelLayers[id];
+  if(!base)throw new Error('Mapa base aún no inicializado');
+  const layers=[base,...(labels?[labels]:[])].map(layer=>{
+    const nativeZoom=Math.min(zoom,layer.options.maxNativeZoom??zoom);
+    const tileSize=layer.getTileSize();
+    const scale=2**(zoom-nativeZoom);
+    const w=tileSize.x*scale,h=tileSize.y*scale;
+    const tiles=[];
+    for(let x=Math.floor(bounds.min.x/w);x<Math.ceil(bounds.max.x/w);x++){
+      for(let y=Math.max(0,Math.floor(bounds.min.y/h));y<Math.min(1<<nativeZoom,Math.ceil(bounds.max.y/h));y++){
+        tiles.push({src:esquemaTileUrl(layer._url,nativeZoom,x,y),x:x*w-bounds.min.x,y:y*h-bounds.min.y,w,h});
+      }
+    }
+    return {tiles,opacity:layer.options.opacity??1};
+  });
+  const attribution=document.createElement('template');
+  attribution.innerHTML=[...new Set([base,labels].filter(Boolean).map(layer=>layer.getAttribution()).filter(Boolean))].join(' · ');
+  const markers=esquemaMarkers.filter(m=>map.hasLayer(m)).map(m=>{
+    const point=map.project(m.getLatLng(),zoom);
+    return {x:point.x-bounds.min.x,y:point.y-bounds.min.y,isMain:m._esqType==='main',
+      meta:{...(m._esqMeta||esquemaAfectacionMeta(m._esqType||'main',m._esqTitle||''))},
+      cardVisible:esquemaMicrocardVisible(m)};
+  });
+  return {
+    W:Math.max(1,Math.round(size.x)),H:Math.max(1,Math.round(size.y)),
+    dpr:Math.min(window.devicePixelRatio||1,2),layers,markers,
+    filter:DC25_CANVAS_FILTERS[dc25GetMapStyle(map)]||'none',
+    attribution:attribution.content.textContent.trim(),
+  };
+}
 
-  status.textContent='Copiando mapa…';
-  esquemaMap.invalidateSize({animate:false});
-
-  const size=esquemaMap.getSize();
-  const W=Math.max(1,Math.round(size.x));
-  const H=Math.max(1,Math.round(size.y));
-  const z=esquemaMap.getZoom();
-  const tileSize=256;
-  const dpr=Math.min(window.devicePixelRatio||1,2);
+async function renderEsquemaExport(snapshot) {
+  const {W,H,dpr,layers,markers,filter,attribution}=snapshot;
   const canvas=document.createElement('canvas');
-  canvas.width=Math.round(W*dpr);
-  canvas.height=Math.round(H*dpr);
-  canvas.style.width=W+'px';
-  canvas.style.height=H+'px';
+  canvas.width=Math.round(W*dpr);canvas.height=Math.round(H*dpr);
   const ctx=canvas.getContext('2d');
   ctx.setTransform(dpr,0,0,dpr,0,0);
+  ctx.fillStyle='#17171a';ctx.fillRect(0,0,W,H);
 
-  // Fondo exactamente igual al mapa mientras se reconstruyen las capas de tiles.
-  ctx.fillStyle='#17171a';
-  ctx.fillRect(0,0,W,H);
-
-  const bounds=esquemaMap.getPixelBounds();
-  const minX=Math.floor(bounds.min.x/tileSize);
-  const maxX=Math.floor(bounds.max.x/tileSize);
-  const minY=Math.floor(bounds.min.y/tileSize);
-  const maxY=Math.floor(bounds.max.y/tileSize);
-  const maxTile=(1<<z)-1;
-
-  // IMPORTANTE: el mapa real utiliza dos capas de tiles para CARTO DARK:
-  // 1) dark_nolabels como base
-  // 2) dark_only_labels como etiquetas por encima.
-  // La versión anterior solo intentaba copiar la primera, y por eso el
-  // resultado podía quedar como fondo + marcadores.
-  const mapId=esquemaMap._leaflet_id;
-  const baseTemplate=(baseLayers[mapId]?._url)||DC25_OSM_URL;
-  const labelTemplate=(labelLayers[mapId]?._url)||null;
-  const baseOpacity=baseLayers[mapId] && typeof baseLayers[mapId].options.opacity==='number'
-    ? baseLayers[mapId].options.opacity : 1;
-  const labelOpacity=labelLayers[mapId] && typeof labelLayers[mapId].options.opacity==='number'
-    ? labelLayers[mapId].options.opacity : 1;
-
-  const tileJobs=[];
-  for(let tx=minX;tx<=maxX;tx++) {
-    for(let ty=minY;ty<=maxY;ty++) {
-      if(ty<0 || ty>maxTile) continue;
-      const px=tx*tileSize-bounds.min.x;
-      const py=ty*tileSize-bounds.min.y;
-      const baseSrc=esquemaTileUrl(baseTemplate,z,tx,ty);
-      const labelSrc=labelTemplate?esquemaTileUrl(labelTemplate,z,tx,ty):null;
-      tileJobs.push((async()=>({
-        px,py,
-        base:await esquemaTileImage(baseSrc),
-        label:labelSrc?await esquemaTileImage(labelSrc):null
-      }))());
+  const ctrl=new AbortController();
+  const timer=setTimeout(()=>ctrl.abort(),2500);
+  try {
+    await Promise.all(layers.flatMap(layer=>layer.tiles.map(async tile=>{
+      tile.image=await esquemaTileImage(tile.src,ctrl.signal);
+    })));
+  }finally{clearTimeout(timer);}
+  const counts=layers.map(({tiles,opacity},i)=>{
+    ctx.save();
+    ctx.globalAlpha=opacity;
+    if(i===0)ctx.filter=filter;
+    let count=0;
+    for(const tile of tiles){
+      if(!tile.image)continue;
+      ctx.drawImage(tile.image,tile.x,tile.y,tile.w,tile.h);
+      count++;
     }
-  }
-
-  // Captura progresiva: un tile bloqueado por CORS nunca debe impedir
-  // que se genere la imagen completa con los tiles que sí sean legibles.
-  const tiles=await Promise.all(tileJobs.map(p => Promise.race([
-    p,
-    new Promise(resolve => setTimeout(() => resolve({px:0,py:0,base:null,label:null}), 2500))
-  ])));
-  let baseLoaded=0, labelLoaded=0;
-
-  // Igual que Leaflet: primero la base, respetando su opacidad.
-  ctx.save();
-  ctx.globalAlpha=baseOpacity;
-  ctx.filter=DC25_CANVAS_FILTERS[dc25GetMapStyle(esquemaMap)]||'none';
-  tiles.forEach(t=>{
-    if(t.base){ ctx.drawImage(t.base,t.px,t.py,tileSize,tileSize); baseLoaded++; }
+    ctx.restore();
+    return count;
   });
-  ctx.restore();
 
-  // Luego las etiquetas, sin perder nombres de calles/avenidas.
-  ctx.save();
-  ctx.globalAlpha=labelOpacity;
-  tiles.forEach(t=>{
-    if(t.label){ ctx.drawImage(t.label,t.px,t.py,tileSize,tileSize); labelLoaded++; }
-  });
-  ctx.restore();
-
-  // Reproducir exactamente los mismos marcadores operativos que están en Leaflet.
-  // No se reclasifican: se usa la metadata almacenada en cada marker.
-  esquemaMarkers.forEach(m=>{
-    if(!esquemaMap.hasLayer(m)) return;
-    const ll=m.getLatLng();
-    const pp=esquemaMap.project(ll,z);
-    const x=pp.x-bounds.min.x;
-    const y=pp.y-bounds.min.y;
-    const meta=m._esqMeta || esquemaAfectacionMeta(m._esqType || 'main',m._esqTitle||'');
-    const isMain=(m._esqType==='main');
+  markers.forEach(({x,y,isMain,meta,cardVisible})=>{
     const r=isMain?15:12;
 
     ctx.save();
@@ -14984,7 +14980,7 @@ async function copiarEsquemaOperativo() {
 
     // La microcard exportada sigue exactamente la regla visual del mapa:
     // hover/click o permanente a zoom alto (>=16).
-    if(!isMain && esquemaMicrocardVisible(m)) {
+    if(!isMain && cardVisible) {
       const label=meta.label;
       ctx.save();
       ctx.font='700 9px monospace';
@@ -15009,44 +15005,59 @@ async function copiarEsquemaOperativo() {
     }
   });
 
-  // CORS es una limitación del navegador al intentar leer píxeles de tiles remotos.
-  // IMPORTANTE: nunca abortar el flujo. Si los tiles no son legibles, conservamos
-  // el comportamiento anterior: generar una imagen con el fondo y los marcadores.
-  const tileWarning = baseLoaded===0;
-  const partialTiles = baseLoaded > 0 && baseLoaded < ((maxX-minX+1)*(maxY-minY+1));
-  if(tileWarning) {
-    console.warn('[ESQUEMA] CARTO no permitió leer tiles. Se mantiene el fallback con fondo + marcadores.');
-    status.textContent='Basemap no exportable por CORS · generando imagen con marcadores…';
-  } else if(partialTiles) {
-    console.warn('[ESQUEMA] Algunos tiles CARTO no fueron legibles; se copian los que sí pudieron capturarse.');
-    status.textContent=`Copiando mapa · ${baseLoaded} tiles legibles…`;
+  if(attribution){
+    ctx.save();
+    ctx.font='10px Arial';ctx.textBaseline='middle';ctx.textAlign='right';
+    ctx.fillStyle='rgba(0,0,0,.8)';
+    const width=Math.min(W,ctx.measureText(attribution).width+12);
+    ctx.fillRect(W-width,H-17,width,17);
+    ctx.fillStyle='#fff';ctx.fillText(attribution,W-5,H-8,Math.max(1,W-10));
+    ctx.restore();
   }
-
   const blob=await new Promise(resolve=>canvas.toBlob(resolve,'image/png'));
-  if(!blob) {
-    status.textContent='No se pudo preparar la imagen.';
-    return;
-  }
+  if(!blob)throw new Error('No se pudo preparar la imagen');
+  return {blob,baseLoaded:counts[0],labelLoaded:counts[1]||0,
+    partial:layers.some(({tiles},i)=>counts[i]<tiles.length)};
+}
 
+let esquemaExportInProgress=false;
+async function copiarEsquemaOperativo() {
+  if(!esquemaMap || esquemaExportInProgress)return;
+  const status=document.getElementById('esquema-status'), generation=esquemaGeneration;
+  const report=text=>{if(status&&generation===esquemaGeneration)status.textContent=text;};
+  esquemaExportInProgress=true;
+  report('Copiando mapa…');
   try {
-    if(navigator.clipboard && window.ClipboardItem) {
-      await navigator.clipboard.write([new ClipboardItem({'image/png':blob})]);
-      status.textContent = tileWarning
-        ? '✓ Mapa copiado · modo compatible (marcadores). Listo para CTRL + V.'
-        : `✓ Mapa copiado · ${baseLoaded} tiles + ${labelLoaded} etiquetas${partialTiles?' · captura parcial':''}. Listo para CTRL + V.`;
+    esquemaMap.invalidateSize({animate:false});
+    const result=renderEsquemaExport(esquemaExportSnapshot(esquemaMap));
+    let clipboard;
+    if(navigator.clipboard?.write && window.ClipboardItem){
+      // Iniciar la escritura durante el gesto del usuario. El PNG se resuelve después.
+      const png=result.then(({blob})=>blob);
+      png.catch(()=>{});
+      try{clipboard=navigator.clipboard.write([new ClipboardItem({'image/png':png})]).then(()=>true,()=>false);}
+      catch(_e){}
+    }
+    const {blob,baseLoaded,labelLoaded,partial}=await result;
+    const warning=!baseLoaded?' · mapa base no exportable, se incluyen los marcadores':partial?' · captura parcial':'';
+    if(await clipboard){
+      report(`✓ Mapa copiado · ${baseLoaded} tiles + ${labelLoaded} etiquetas${warning}. Listo para CTRL + V.`);
       return;
     }
-  } catch(e) {
-    console.warn('[ESQUEMA] Clipboard image no disponible:', e);
-  }
-
-  const url=URL.createObjectURL(blob);
-  const w=window.open(url,'_blank');
-  if(w) {
-    status.textContent='Portapapeles no disponible. Mapa abierto para copia manual.';
-    setTimeout(()=>URL.revokeObjectURL(url),60000);
-  } else {
-    status.textContent='El navegador bloqueó el portapapeles y la ventana de copia.';
+    const url=URL.createObjectURL(blob);
+    let opened;
+    try{opened=window.open(url,'_blank');}catch(_e){}
+    if(opened){
+      report('Portapapeles no disponible. Imagen abierta para copia manual'+warning+'.');
+      setTimeout(()=>URL.revokeObjectURL(url),60000);
+    }else{
+      URL.revokeObjectURL(url);
+      report('El navegador bloqueó el portapapeles y la ventana de copia.');
+    }
+  }catch(_e){
+    report('No se pudo preparar la imagen. Volvé a intentar la copia.');
+  }finally{
+    esquemaExportInProgress=false;
   }
 }
 
@@ -15069,6 +15080,7 @@ let dvRoutes = new Map(), dvSelectedRoute = null, dvRoutePolys = new Map();
 let dvArrowLayer = null, dvArrowGeometry = [], dvArrowMarkers = [], dvArrowsEnabled = true;
 let dvKmlDirectionIds = new Set();
 const dvFetchCache = new Map(); // Cache limitado a la afectación activa; evita descargas repetidas al alternar filtros.
+let dvRefreshGeneration = 0;
 // Cartelería: capa opcional que consume un GeoJSON por escenario en la misma carpeta del desvío.
 // Los archivos originales de QGIS permanecen intactos; si no hay cartelería se informa sin afectar otras capas.
 let dvSignsLayer=null, dvSignsEnabled=false, dvSignsRecords=[], dvSignsLoading=false;
@@ -15413,7 +15425,7 @@ async function dvRead(path) {
   const promise=fetch(url,{cache:'no-store'}).then(response=>{
     if(!response.ok)throw new Error('HTTP '+response.status+' — '+path);
     return response.json();
-  }).catch(error=>{dvFetchCache.delete(path);throw error;});
+  }).catch(error=>{if(dvFetchCache.get(path)===promise)dvFetchCache.delete(path);throw error;});
   dvFetchCache.set(path,promise);
   return promise;
 }
@@ -15545,51 +15557,59 @@ function dvScheduleCase(j){
  const selected=document.getElementById('dv-caso')?.value||'';
  return cs[selected!==''?Number(selected):0]||null;
 }
-function dvScheduleCatalogFolders(folders,automatic){
+function dvScheduleCatalogFolders(folders,automatic,packageId){
  const set=new Set(folders||[]);
  dvCatalog=dvAllCatalog.filter(a=>set.has(a.carpeta));
- dvPopulateAvailable(automatic);
+ dvPopulateAvailable(automatic,packageId);
 }
-function dvFilterByJornada(){
+function dvFilterByJornada(selection){
  const day=document.getElementById('dv-jornada')?.value||'';
  const j=dvJornadas.find(x=>x.fecha===day);
  if(!j){
   dvFillSelect('dv-caso',[],'Sin caso');dvFillSelect('dv-locacion',[],'Sin locación');
   dvSetScheduleInfo('Consulta libre · Todas las afectaciones publicadas, sin atribución temporal.');
-  dvCatalog=[...dvAllCatalog];dvPopulateAvailable(true);return;
+  dvCatalog=[...dvAllCatalog];dvPopulateAvailable(true,selection?.packageId);return;
  }
  const cs=Array.isArray(j.casos)?j.casos:[];
  dvFillSelect('dv-caso',cs.map((c,i)=>[String(i),c.nombre]),cs.length>1?'Escenario A (predeterminado)':'Escenario general');
  // Show A as selected by default but allow switching without loading several scenarios.
  const combo=document.getElementById('dv-caso');if(combo&&cs.length>1)combo.value='0';
- dvChooseCase();
+ const previousCase=cs.findIndex(c=>c.nombre===selection?.caseName);
+ if(combo&&previousCase>=0)combo.value=String(previousCase);
+ dvChooseCase(selection);
 }
-function dvChooseCase(){
+function dvChooseCase(selection){
  const day=document.getElementById('dv-jornada')?.value||'';
  const j=dvJornadas.find(x=>x.fecha===day);const c=dvScheduleCase(j);
  if(!c){dvFillSelect('dv-locacion',[],'Sin locación');dvScheduleCatalogFolders([],false);return;}
  const locs=(c.locaciones_detalle||[]).filter(x=>x.nombre!=='Vista integral de la jornada');
  dvFillSelect('dv-locacion',locs.map((loc,i)=>[String(i),loc.nombre]),'Todas las locaciones · Vista integral');
+ const previousLocation=locs.findIndex(loc=>loc.nombre===selection?.locationName);
+ const location=document.getElementById('dv-locacion');
+ if(location&&previousLocation>=0){location.value=String(previousLocation);dvChooseLocation(selection);return;}
  // The combined QGIS file (when present) is the one and only full-day view.
- dvScheduleCatalogFolders(c.paquetes||[],true);
+ dvScheduleCatalogFolders(c.paquetes||[],true,selection?.packageId);
  dvSetScheduleInfo((j.etiqueta||j.fecha)+' · '+c.nombre+' · '+c.descripcion+' · Referencia informe: '+c.total_lineas+' líneas, '+c.total_paradas_anuladas+' paradas. '+(c.estado==='EN_PROCESO_NO_APROBADO'?'⚠ ESCENARIO D EN PROCESO, NO APROBADO. ':'')+'Propuesta para consulta, no vigencia confirmada.');
 }
-function dvChooseLocation(){
+function dvChooseLocation(selection){
  const day=document.getElementById('dv-jornada')?.value||'';
  const j=dvJornadas.find(x=>x.fecha===day),c=dvScheduleCase(j);
  if(!c)return;
  const index=document.getElementById('dv-locacion')?.value||'';
  const locs=(c.locaciones_detalle||[]).filter(x=>x.nombre!=='Vista integral de la jornada');
  const loc=index===''?null:locs[Number(index)];
- dvScheduleCatalogFolders(loc?.candidatos||c.paquetes||[],true);
+ dvScheduleCatalogFolders(loc?.candidatos||c.paquetes||[],true,selection?.packageId);
  dvSetScheduleInfo((j.etiqueta||j.fecha)+' · '+c.nombre+' · '+(loc?loc.nombre+' · '+(loc.nota||''):'Vista integral de la jornada, sin duplicar otras alternativas.')+(c.estado==='EN_PROCESO_NO_APROBADO'?' ⚠ EN PROCESO · NO APROBADO.':'')+' · Planificación propuesta.');
 }
-function dvPopulateAvailable(automatic){
+function dvPopulateAvailable(automatic,packageId){
   const select=document.getElementById('dv-select');if(!select)return;
   select.replaceChildren(new Option(dvCatalog.length?'Seleccioná una afectación…':'Sin paquetes vinculados',''));
   for(const a of dvCatalog)select.add(new Option(a.nombre||a.carpeta,a.id||a.carpeta));
   select.value='';
-  if(automatic && dvCatalog.length)select.value=dvCatalog[0].id||dvCatalog[0].carpeta;
+  if(automatic && dvCatalog.length){
+    const item=dvCatalog.find(a=>(a.id||a.carpeta)===packageId)||dvCatalog[0];
+    select.value=item.id||item.carpeta;
+  }
   if(automatic && dvCatalog.length){dvSelect();return;}
   ++dvRequestId;dvInitMap();dvClear();dvStatus('Seleccioná una afectación para visualizarla.');
 }
@@ -15607,15 +15627,15 @@ function dvUpdateCroquis(folder){
 }
 async function dvRefresh() {
   dvFetchCache.clear(); // Actualización explícita: releer catálogo y archivos del repositorio.
-  const id=++dvRequestId;
+  const generation=++dvRefreshGeneration;
   dvStatus('Leyendo catálogo…');
   try {
     const catalog=await dvRead('catalogo.json');
-    if(id!==dvRequestId)return;
+    if(generation!==dvRefreshGeneration)return;
     if(!Array.isArray(catalog.afectaciones))throw new Error('El catálogo no contiene afectaciones');
-    dvAllCatalog=catalog.afectaciones.filter(x=>x && x.activa!==false && typeof x.carpeta==='string');
+    const catalogEntries=catalog.afectaciones.filter(x=>x && x.activa!==false && typeof x.carpeta==='string');
     // Si falta el JSON o tiene otro formato, no se pierde el selector: respaldo integrado con advertencia.
-    dvJornadasAviso='';
+    let jornadas, origen, aviso='';
     try{
       const schedule=await dvRead('jornadas_papa2026.json');
       if(schedule.version!==2 || Number(schedule.revision||0)<3 || !Array.isArray(schedule.jornadas)){
@@ -15623,20 +15643,33 @@ async function dvRefresh() {
       }
       const parsed=schedule.jornadas.filter(j=>/^\d{4}-\d{2}-\d{2}$/.test(j.fecha)&&Array.isArray(j.casos));
       if(!parsed.length)throw new Error('El archivo no contiene jornadas válidas');
-      dvJornadas=parsed;
-      dvJornadasOrigen='github';
-      console.info('[DESVÍOS] Matriz cargada desde GitHub:',dvJornadas.length,'jornadas');
+      jornadas=parsed;
+      origen='github';
     }catch(e){
-      dvJornadas=DV_JORNADAS_RESPALDO.jornadas;
-      dvJornadasOrigen='respaldo';
-      dvJornadasAviso='No se pudo leer la matriz remota ('+e.message+'). Se utiliza respaldo preliminar integrado.';
-      console.warn('[DESVÍOS] '+dvJornadasAviso);
+      jornadas=DV_JORNADAS_RESPALDO.jornadas;
+      origen='respaldo';
+      aviso='No se pudo leer la matriz remota ('+e.message+'). Se utiliza respaldo preliminar integrado.';
     }
-    if(id!==dvRequestId)return;
+    if(generation!==dvRefreshGeneration)return;
+    const day=document.getElementById('dv-jornada')?.value||'';
+    const selectedCase=dvScheduleCase(dvJornadas.find(j=>j.fecha===day));
+    const locationIndex=document.getElementById('dv-locacion')?.value||'';
+    const locations=(selectedCase?.locaciones_detalle||[]).filter(x=>x.nombre!=='Vista integral de la jornada');
+    const selection={
+      caseName:selectedCase?.nombre,
+      locationName:locationIndex===''?null:locations[Number(locationIndex)]?.nombre,
+      packageId:document.getElementById('dv-select')?.value,
+    };
+    dvAllCatalog=catalogEntries;
+    dvJornadas=jornadas;
+    dvJornadasOrigen=origen;
+    dvJornadasAviso=aviso;
+    if(aviso)console.warn('[DESVÍOS] '+aviso);
     dvRenderJornadas();
     dvLoaded=true;
-    dvFilterByJornada();
-  }catch(e){if(id!==dvRequestId)return;dvStatus('Error al cargar catálogo: '+e.message);console.error('[DESVÍOS]',e);}
+    if(dvJornadas.some(j=>j.fecha===day))document.getElementById('dv-jornada').value=day;
+    dvFilterByJornada(selection);
+  }catch(e){if(generation!==dvRefreshGeneration)return;dvStatus('Error al cargar catálogo: '+e.message);console.error('[DESVÍOS]',e);}
 }
 function dvClear(){
   dvSpecialReset();dvClearSigns();dvClearStops();dvUpdateCroquis("");dvMissingData=null;dvActiveFolder="";dvDetailFeatures=new Map();dvAlertOpen="";
@@ -15976,35 +16009,21 @@ function dvEscape(value){return value.replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&
 //  PLANNER OPERATIVO v1 — AGENDA DE LECTURA
 //  No guarda seguimientos ni modifica las fuentes.
 // ════════════════════════════════════════════
-let plAllObras = null, plObrasPromise = null, plObrasError=false;
+let plAllObras = null, plObrasPromise = null, plObrasError=false, plObrasLastSuccess=null;
 let plGeoWorking=false, plGeoWork=null, plGeoRevision=0;
 const plEsc = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const plNorm = value => String(value ?? '').normalize('NFD').replace(/[\u0300-\u036f]/g,'').trim().toUpperCase().replace(/\s+/g,' ');
 function plDateKey(value) {
-  if (!value) return '';
-  const s=String(value).trim();
-  let m=s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
-  if(m)return `${m[1]}-${m[2].padStart(2,'0')}-${m[3].padStart(2,'0')}`;
-  m=s.match(/^(\d{1,2})[\/.-](\d{1,2})[\/.-](\d{4})/);
-  if(m)return `${m[3]}-${m[2].padStart(2,'0')}-${m[1].padStart(2,'0')}`;
-  return '';
+  return operationalDateKey(value);
 }
 function plToday(){
-  const now=new Date();
-  const key=[now.getFullYear(),String(now.getMonth()+1).padStart(2,'0'),String(now.getDate()).padStart(2,'0')].join('-');
-  document.getElementById('pl-date').value=key;plRender();
+  document.getElementById('pl-date').value=civilDay(buenosAiresCivil());plRender();
 }
 async function plReadObras(){
   if(plObrasPromise)return plObrasPromise;
   plObrasPromise=(async()=>{
-    const ctrl=new AbortController();const timer=setTimeout(()=>ctrl.abort(),20000);
     try{
-      const res=await fetch(CSV_OBRAS,{signal:ctrl.signal});
-      if(!res.ok)throw new Error(`HTTP ${res.status}`);
-      const rows=parseCSVRaw(await res.text());
-      const hi=findHeader(rows,['CALLE','INICIO','FIN','ESTADO','SOLICITANTE']);
-      const objs=toObjects(rows,hi>=0?hi:0);
-      if(!objs.length)throw new Error('La hoja de Obras no devolvió registros');
+      const objs=await readObrasCSV();
       plAllObras=objs.map(r=>({
         id:r['EXPEDIENTE']||r['RESO']||'', expediente:r['EXPEDIENTE']||'',
         estado:r['ESTADO']||'', tema:r['TEMA']||'', suceso:r['SUCESO']||'',
@@ -16012,23 +16031,26 @@ async function plReadObras(){
         tenor:r['TENOR']||'', inicio:r['INICIO']||'', fin:r['FIN']||'',prorroga:r['PRORROGA']||'',
         solicitante:r['SOLICITANTE']||'',observaciones:r['OBSERVACIONES']||''
       }));
+      plObrasLastSuccess=Date.now();
       plObrasError=false;
-    } finally {clearTimeout(timer);plObrasPromise=null;}
+    } catch(error) {
+      plObrasError=true;
+      throw error;
+    } finally {plObrasPromise=null;}
   })();
   return plObrasPromise;
 }
 async function plRefresh(force){
   const status=document.getElementById('pl-status');
-  if(status)status.textContent='Actualizando fuentes disponibles…';
+  if(status)status.textContent=force?'Actualizando Obras; las fuentes compartidas se consultan si aún no tienen una lectura válida…':'Comprobando lecturas disponibles…';
   const tasks=[];
   if(force||plAllObras===null)tasks.push(plReadObras().catch(()=>{
-    plObrasError=true;
     console.warn('[Planner] Falló la lectura de Obras.');
   }));
-  // Se reutilizan las mismas funciones existentes. No modificamos sus resultados.
-  if(!allSucesos.length&&!allSemaforos.length)tasks.push(Promise.resolve(cargarDatos()).catch(e=>console.warn('[Planner] Operativa:',e)));
-  if(!allGruas.length)tasks.push(Promise.resolve(cargarGruas()).catch(e=>console.warn('[Planner] Grúas:',e)));
-  if(!allColectivos.length)tasks.push(Promise.resolve(cargarColectivos()).catch(e=>console.warn('[Planner] Solicitudes:',e)));
+  // Actualizar revalida Obras. Las demás lecturas siguen a cargo de sus módulos.
+  if(dqLastSuccess===null)tasks.push(cargarDatos());
+  if(!radarAuxReads['Grúas'].lastSuccess)tasks.push(cargarGruas());
+  if(!radarAuxReads.Solicitudes.lastSuccess)tasks.push(cargarColectivos());
 
   await Promise.allSettled(tasks);
   if(force)plGeoRevision++;
@@ -16081,12 +16103,12 @@ function plEvents(date){
     if(obra.calle&&obra.entrecalle1)plVerifiedWorksByStreet.set(place,ll);
   }
   (plAllObras||[]).forEach((o,i)=>{
-    const a=plDateKey(o.inicio), z=plDateKey(o.prorroga)||plDateKey(o.fin);
+    const a=plDateKey(o.inicio), end=plDateKey(o.prorroga)?o.prorroga:o.fin;
     if(!a||a!==date)return; // Prioridad absoluta: inicio programado en la jornada seleccionada
     if(/RECHAZ|CANCEL|ANUL|BAJA/.test(plNorm(o.estado)))return;
     const addr=[o.calle,o.e1,o.e2].filter(Boolean).join(' · ');
     const front=JSON.stringify([o.expediente||i,...[o.calle,o.e1,o.e2].map(plNorm)]);
-    add(agenda,{geoStreet:o.calle,geoCross:o.e1,geoOther:o.e2,key:key('obras',front,addr,a),source:'obras',type:plWorkType(o),time:plTimeOf(o.inicio)||'Inicio hoy · Sin horario',title:addr||o.suceso||'Obra programada',desc:[o.tenor,o.tema,o.suceso].filter(Boolean).join(' · '),ref:o.expediente?'Expediente: '+o.expediente:'Sin expediente',sub:`Inicio previsto: ${o.inicio} · Fin/prórroga: ${o.prorroga||o.fin||'Sin dato'}`, tenor:o.tenor, estado:o.estado, location:addr, coords:coords(o)||(
+    add(agenda,{geoStreet:o.calle,geoCross:o.e1,geoOther:o.e2,key:key('obras',front,addr,a),source:'obras',type:plWorkType(o),time:plTimeOf(o.inicio)||'Inicio hoy · Sin horario',title:addr||o.suceso||'Obra programada',desc:[o.tenor,o.tema,o.suceso].filter(Boolean).join(' · '),ref:o.expediente?'Expediente: '+o.expediente:'Sin expediente',sub:`Inicio previsto: ${o.inicio} · Fin/prórroga: ${end||'Sin dato'}`, tenor:o.tenor, estado:o.estado, location:addr, coords:coords(o)||(
       o.calle&&o.e1?plVerifiedWorksByStreet.get(plNorm(o.calle+'|'+o.e1)):null
     )||null,isNewToday:true});
   });
@@ -16101,16 +16123,17 @@ function plEvents(date){
     const addr=[s.calle1,s.calle2].filter(Boolean).join(' · ');
     add(novedades,{geoStreet:s.calle1,geoCross:s.calle2,key:key('operativa',s.id,addr,s.fecha),source:'operativa',type:'Suceso en calle',time:s.hora||'Sin horario',title:addr||s.subtipo||'Suceso',desc:[s.subtipo,s.descripcion,s.criticidad].filter(Boolean).join(' · '),ref:s.id?'ID: '+s.id:'Vista Operativa',sub:s.baseAsignada?'Base: '+s.baseAsignada:'', tenor:s.tenor||s.tipoOp, criticidad:s.criticidad, location:addr, coords:coords(s)});
   });
+  const jornada = civilDay(buenosAiresCivil());
   (typeof allSemaforos!=='undefined'?allSemaforos:[]).forEach((s,i)=>{
     // Semáforos no trae una fecha confiable para esta vista: solo se muestra en HOY.
-    if(date!==plDateKey(new Date().toLocaleDateString('es-AR')))return;
+    if(date!==jornada)return;
     const addr=[s.calle1||s.calle,s.calle2].filter(Boolean).join(' · ');
     add(novedades,{geoStreet:s.calle1,geoCross:s.calle2,key:key('semaforos',s.id||i,addr,date),source:'semaforos',type:'Semáforo',time:'En seguimiento de origen',title:addr||'Falla de semáforo',desc:s.tipoFalla||s.falla||s.estado||'',ref:'Módulo Operativo',sub:'Estado de origen; sin fecha específica', criticidad:s.criticidad, estado:s.estado, location:addr, coords:coords(s)});
   });
   (typeof allColectivos!=='undefined'?allColectivos:[]).forEach((s,i)=>{
     if(plDateKey(s.fecha)!==date)return;
     const addr=[s.calle1,s.calle2].filter(Boolean).join(' · ');
-    add(novedades,{geoStreet:s.calle1,geoCross:s.calle2,key:key('solicitudes',s.id,addr,s.fecha),source:'solicitudes',type:'Solicitud',time:s.horaIngreso||'Sin horario',title:addr||s.motivo||'Solicitud',desc:[s.motivo,s.descripcion,s.area].filter(Boolean).join(' · '),ref:s.id?'ID: '+s.id:'Solicitudes',sub:s.resuelto?'Estado: '+s.resuelto:'', tenor:s.motivo, estado:s.resuelto, location:addr, coords:coords(s)});
+    add(novedades,{geoStreet:s.calle1,geoCross:s.calle2,key:key('solicitudes',s.id,addr,s.fecha),source:'solicitudes',type:'Solicitud',time:s.horaIngreso||'Sin horario',title:addr||s.motivo||'Solicitud',desc:[s.motivo,s.descripcion,s.area].filter(Boolean).join(' · '),ref:s.id?'ID: '+s.id:'Solicitudes',sub:'Estado: '+solicitudEstadoLabel(solicitudEstado(s.resuelto)), tenor:s.motivo, estado:s.resuelto, location:addr, coords:coords(s)});
   });
   // Desvíos: solo contexto del plan del día, nunca se presume que estén implementados.
   if(typeof dvJornadas!=='undefined'&&Array.isArray(dvJornadas)){
@@ -16226,6 +16249,19 @@ async function plDrainGeocode(){
   }
 }
 
+function plSourceStatus(name, read, count, jornada, maxAgeMinutes=Infinity) {
+  const last = read.lastSuccess;
+  const reference = last ? ' · '+operationalReadLabel(last) : '';
+  const preserved = count==null ? ' · sin datos anteriores'
+    : ` · ${count} ${count===1?'registro':'registros'} de la última carga`;
+  if(read.loading)return name+': actualizando'+preserved+reference;
+  if(read.failed)return name+': falló la actualización'+preserved+reference;
+  if(!last)return name+': sin lectura válida';
+  const stale = civilDay(buenosAiresCivil(new Date(last)))!==jornada ||
+    Math.floor((Date.now()-last)/60000)>maxAgeMinutes;
+  return name+': '+(stale?'desactualizada':count?'lectura vigente':'válida sin registros')+reference;
+}
+
 function plRender(){
   if(!plActive())return;
   plPrepareGeocode();
@@ -16253,14 +16289,17 @@ function plRender(){
   plMapRender(visible);
   plGeocodeVisible(visible);
   const status=document.getElementById('pl-status');
-  const count=plAllObras?.length;
-  const previous=count==null?'':' · '+count+(count===1?' registro':' registros')+' de la última carga';
-  const obrasStatus=plObrasPromise
-    ? 'Obras: actualizando'+previous
-    : plObrasError
-      ? 'Obras: falló la actualización'+(previous||' · sin datos anteriores')
-      : count==null?'Obras: sin lectura':'Obras: '+count+' registros fuente (filtrado por inicio)';
-  status.textContent=`${obrasStatus} · Grúas: ${typeof allGruas!=='undefined'?allGruas.length:0} · Sucesos: ${typeof allSucesos!=='undefined'?allSucesos.length:0} · Solicitudes: ${typeof allColectivos!=='undefined'?allColectivos.length:0} · Vista de solo lectura`;
+  const jornada = civilDay(buenosAiresCivil());
+  const totalOp=allSucesos.length+allCongestiones.length+allSemaforos.length;
+  const sourceStatus=[
+    plSourceStatus('Obras',{lastSuccess:plObrasLastSuccess,failed:plObrasError,loading:!!plObrasPromise},plAllObras?.length,jornada),
+    plSourceStatus('Operativa y Semáforos',{lastSuccess:dqLastSuccess,failed:dqDataError,loading:!!operativaLoadPromise},dqLastSuccess?totalOp:null,jornada,10),
+    plSourceStatus('Grúas',radarAuxReads['Grúas'],radarAuxReads['Grúas'].lastSuccess?allGruas.length:null,jornada),
+    plSourceStatus('Solicitudes',radarAuxReads.Solicitudes,radarAuxReads.Solicitudes.lastSuccess?allColectivos.length:null,jornada),
+    typeof dvJornadasOrigen==='undefined'||dvJornadasOrigen==='pendiente'?'Desvíos: sin lectura de la fuente remota':
+      dvJornadasOrigen==='respaldo'?'Desvíos: planificación preliminar de respaldo':'Desvíos: planificación preliminar leída por su módulo',
+  ].join('  |  ');
+  if(status.textContent!==sourceStatus)status.textContent=sourceStatus;
 }
 // Refresca el tablero mientras esté abierto, reutilizando los datos existentes.
 setInterval(()=>{if(document.getElementById('view-planner')?.classList.contains('active'))plRender();},15000);
@@ -16793,7 +16832,7 @@ const byType=Object.fromEntries(statuses.map(x=>[x.type,x]));
 // Congestión y Sucesos provienen de la misma planilla: no son fuentes independientes.
 const sourceGroup=type=>type==='congestion'?'operativa':type==='sucesos'?'operativa':type;
 let radarEligible={},radarUnlocated={};
-const requestOpen=o=>!(/^(SI|SÍ|S|TRUE|1|RESUELTO|FINALIZADO|CERRADO|CANCELADO|ANULADO)$/.test(normal(o.resuelto)));
+const requestOpen=o=>['pendiente','indeterminada'].includes(solicitudEstado(o.resuelto));
 // El Radar analiza ÚNICAMENTE solicitudes abiertas cuya FECHA sea el día local del operador.
 // Nunca hereda el período seleccionado en Solicitudes y no incorpora registros sin fecha inequívoca.
 const requestToday=(o,jornada)=>requestOpen(o)&&day(o.fecha)===jornada;
@@ -16876,7 +16915,7 @@ function records(jornada=today(),sources=radarSourceStates(jornada)){
  // Todas las grúas de hoy a +7 días (incluidos ambos extremos), sin discriminar por aceptación.
  const window=grRadarWindow(jornada);
  push('gruas','Grúas',allGruas,o=>grRadarInWindow(o,window),o=>[o.calle,o.altura||o.entrecalle1].filter(Boolean).join(' '),o=>['DÍA '+grRadarDate(o),'ESTADO '+grRadarStatus(o),o.tipoTrabajo,o.tenor,o.exp].filter(Boolean).join(' · '));
- // Solo solicitudes PENDIENTES de HOY: independientemente del filtro de Solicitudes.
+  // Solicitudes de HOY sin cierre confirmado, independientemente del filtro de Solicitudes.
  // El buscador universal conserva su propio alcance; Radar no usa solicitudes históricas.
  push('solicitudes','Solicitudes',allColectivos,o=>requestToday(o,jornada),o=>intersection(o)||o.geolocalizacion,o=>'Línea '+(o.linea||'—')+' · '+(o.motivo||'Solicitud')+' · '+(o.fecha||'Sin fecha'));
  data.forEach((x,i)=>x.id=i);
@@ -17759,14 +17798,30 @@ function chooseZone(index,focus){
  drawZoneList();drawRadar();zoneFit(zones[index],true);
  const card=$('sup28-radar-list').querySelector('[data-zone="'+radarSelected+'"]');if(card&&focus)card.scrollIntoView({block:'nearest',behavior:'smooth'});
 }
-function updateRadar(){
+let radarZoneSnapshot=null;
+function radarZonesFor(points, mode, jornada, force=false){
+  const inputs=points.map(p=>[p.id,p.index,p.type,p.lat,p.lng,p.title,p.detail,p.label,p.contextOnly,p.contextReason,
+    p.src?.estado,p.src?.dia,p.src?.criticidad,p.src?.prioridad,p.src?.tipoFalla]);
+  const signature=JSON.stringify([mode,jornada,inputs]);
+  const previous=radarZoneSnapshot;
+  if(!force&&previous&&previous.signature===signature&&previous.barrios===sup285Barrios&&
+    points.every((p,i)=>p.src===previous.points[i].src)){
+    for(const zone of previous.zones)zone.route=routeContext(zone);
+    return previous;
+  }
+  radarZoneSnapshot={signature,barrios:sup285Barrios,points,zones:sup285ExclusiveZones(points,mode)};
+  return radarZoneSnapshot;
+}
+function updateRadar(force=false){
  const panel=$('view-radar');if(!panel)return;
  const rad=$('sup28-radius').value||'auto';
  const prev=zones[radarSelected];
  const jornada=today(), sources=radarSourceStates(jornada);
- radarPoints=records(jornada,sources);zones=sup285ExclusiveZones(radarPoints,rad);radarLast=Date.now();
- radarSelected=-1;
- if(prev){let best=-1,match=0;
+ const snapshot=radarZonesFor(records(jornada,sources),rad,jornada,force===true);
+ const changed=zones!==snapshot.zones;
+ radarPoints=snapshot.points;zones=snapshot.zones;radarLast=Date.now();
+ if(changed)radarSelected=-1;
+ if(changed&&prev){let best=-1,match=0;
    for(let i=0;i<zones.length;i++){const z=zones[i];if(distance(prev,z)>Math.max(450,Math.min(650,(prev.radius+z.radius)/2)))continue;
      const overlap=z.items.filter(p=>prev.items.some(q=>q.type===p.type&&q.title===p.title&&distance(p,q)<35)).length;
      if(overlap>match){best=i;match=overlap;}}
@@ -17928,7 +17983,7 @@ $('sup281-inspector-evidences')?.addEventListener('click',e=>{const loc=e.target
 $('sup28-search-results')?.addEventListener('click',e=>{const button=e.target.closest('[data-search-index]');if(button)openResult(searchEntries[Number(button.dataset.searchIndex)]);});
 $('sup28-radius')?.addEventListener('change',updateRadar);
 $('sup28-level-filter')?.addEventListener('change',()=>{drawZoneList();drawRadar();});
-$('sup28-radar-refresh')?.addEventListener('click',()=>{updateRadar();void loadMissing(true);});
+$('sup28-radar-refresh')?.addEventListener('click',()=>{updateRadar(true);void loadMissing(true);});
 $('sup28-search-input')?.addEventListener('input',()=>{clearTimeout(searchRequestTimer);searchRequestTimer=setTimeout(renderSearch,130);});
 $('sup28-search-launch')?.addEventListener('click',openSearch);
 $('sup28-search-close')?.addEventListener('click',closeSearch);
