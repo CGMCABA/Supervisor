@@ -53,6 +53,7 @@
 <script>
 // Mapa Leaflet propio del Planner, independiente de mapas de otros módulos.
 let plMap=null,plMapGroup=null,plMapFrame=null;
+let plEventMapGroup=null,plEventMapShown=false;
 let plMapResizeBound=false,plMapBaseReady=false,plMapBaseRetryAt=0;
 const plMapMarkers=new Map();
 
@@ -114,22 +115,34 @@ function plMapRender(events){
   plMapEnsure();
   if(!plMapGroup)return;
   const count=document.getElementById('pl-map-count'), note=document.getElementById('pl-map-note');
+  const showEvents=plShowEvents();
+  const visible=events.filter(event=>showEvents||event.category!=='eventos');
+  const shown=()=>[...plMapMarkers.values()].filter(entry=>entry.group!==plEventMapGroup||plEventMapShown).length;
   try{
-    const located=new Map(events.filter(e=>e.coords).map(e=>[e.key,e]));
-    for(const [key,{marker}] of plMapMarkers){
+    const located=new Map(events.filter(e=>e.coords).map(e=>[e.mapKey||e.key,e]));
+    if(!plEventMapGroup && events.some(e=>e.category==='eventos'))plEventMapGroup=L.featureGroup();
+    if(plEventMapGroup && showEvents!==plEventMapShown){
+      if(showEvents)plEventMapGroup.addTo(plMap);
+      else plMap.removeLayer(plEventMapGroup);
+      plEventMapShown=showEvents;
+    }
+    for(const [key,{marker,group}] of plMapMarkers){
       if(!located.has(key)){
-        plMapGroup.removeLayer(marker);
+        group.removeLayer(marker);
         plMapMarkers.delete(key);
       }
     }
     for(const [key,e] of located){
       const current=plMapMarkers.get(key);
-      const popup='<b>'+plEsc(e.title)+'</b><div>'+plEsc(e.type)+' · '+plEsc(e.reason)+'</div>';
+      const isEvent=e.category==='eventos';
+      const group=isEvent?plEventMapGroup:plMapGroup;
+      const popup=isEvent?plEventPopup(e):'<b>'+plEsc(e.title)+'</b><div>'+plEsc(plActivityLabel(e))+' · '+plEsc(e.reason)+'</div>';
       const color={critical:'#ef4444',high:'#f97316',medium:'#38bdf8',info:'#a0a0aa'}[e.level];
       if(!current){
-        const marker=L.circleMarker(e.coords,{radius:6,color,weight:2,fillColor:color,fillOpacity:.7})
-          .bindPopup(popup).addTo(plMapGroup);
-        plMapMarkers.set(key,{marker,coords:e.coords,popup,color});
+        // El anillo distingue Eventos con los mismos colores de criticidad.
+        const marker=L.circleMarker(e.coords,{radius:isEvent?9:6,color,weight:isEvent?3:2,fillColor:color,fillOpacity:isEvent ? .25 : .7})
+          .bindPopup(popup,isEvent?{autoPan:false}:undefined).addTo(group);
+        plMapMarkers.set(key,{marker,group,coords:e.coords,popup,color});
         continue;
       }
       if(current.coords[0]!==e.coords[0] || current.coords[1]!==e.coords[1]){
@@ -140,7 +153,7 @@ function plMapRender(events){
       if(current.color!==color){current.marker.setStyle({color,fillColor:color});current.color=color;}
     }
     const pending={pending:0,working:0,temporary:0,missing:0,unavailable:0};
-    for(const event of events)if(!event.coords)pending[event.geoStatus||'unavailable']++;
+    for(const event of visible)if(!event.coords)pending[event.geoStatus||'unavailable']++;
     if(note){
       const details=[
         [pending.pending+pending.working,'en geocodificación'],
@@ -149,12 +162,12 @@ function plMapRender(events){
         [pending.unavailable,'sin dirección precisa']
       ].filter(([amount])=>amount).map(([amount,label])=>amount+' '+label).join(' · ');
       const summary=events.length
-        ? plMapMarkers.size+' ubicaciones en el mapa'+(details?' · '+details:'')+'.'
+        ? shown()+' ubicaciones en el mapa'+(details?' · '+details:'')+'.'+(showEvents?'':' Capa Eventos oculta.')
         : 'No hay registros para la fecha y los filtros seleccionados.'+(plMapBaseReady?' Consultá el estado del mapa base.':'');
       note.textContent=(plMapBaseReady?'':'⚠ Mapa base no disponible. Se volverá a intentar. ')+summary;
     }
   }catch(err){console.error('[Planner] Error renderizando mapa:',err);if(note)note.textContent='⚠ Error al actualizar las ubicaciones del mapa.';}
-  finally{if(count)count.textContent=String(plMapMarkers.size);}
+  finally{if(count)count.textContent=String(shown());}
 }
 </script>
 <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet.markercluster/1.5.3/MarkerCluster.min.css"
@@ -4568,7 +4581,16 @@ body.theme-light :is(#view-obras,#view-gruas,#view-colectivos) .dc22-focus-btn{b
 #view-planner .pl-item h4{font-size:11.5px;line-height:1.25}
 #view-planner .pl-item p{font-size:10px;line-height:1.45}
 #view-planner .pl-map-panel{display:flex;flex-direction:column;overflow:hidden}
-#view-planner .dc23-map-head-actions{display:flex;align-items:center;gap:8px}
+#view-planner .dc23-map-head-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+#view-planner .pl-event-layer{display:inline-flex;align-items:center;gap:5px;min-height:28px;font:600 10px var(--sans);color:var(--text2);cursor:pointer}
+#view-planner .pl-event-layer input{margin:0;accent-color:var(--amber)}
+#view-planner .pl-event-details{margin-top:6px;color:var(--text2);font:500 10px/1.45 var(--sans)}
+#view-planner .pl-event-details summary{width:fit-content;min-height:26px;padding:5px 0;cursor:pointer;color:var(--blue)}
+#view-planner .pl-event-front{border-top:1px solid var(--border);padding:6px 0;overflow-wrap:anywhere}
+#view-planner .pl-event-front p{margin:2px 0;white-space:pre-line}
+#view-planner .pl-event-popup{max-height:min(45vh,280px);overflow:auto}
+#view-planner .pl-event-location{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-top:4px}
+#view-planner .pl-event-location .pl-btn{min-height:26px;padding:3px 7px;font-size:9px}
 #view-planner .dc23-pl-map-stage{position:relative;display:flex;flex:1;min-height:190px;min-width:0;background:#07111B}
 #view-planner #pl-map{flex:1;min-height:190px;width:100%;height:100%;z-index:1}
 #view-planner .dc23-map-legend{position:absolute;z-index:401;bottom:10px;left:10px;display:flex;flex-wrap:wrap;gap:7px;border-radius:8px;border:1px solid rgba(128,162,182,.3);background:rgba(8,18,27,.9);padding:7px 9px;pointer-events:none}
@@ -6050,7 +6072,7 @@ body.theme-light #view-radar .sup285-zone-summary{background:rgba(62,101,134,.07
   <div class="pl-controls">
     <label>Jornada <input type="date" id="pl-date" onchange="plRender()"></label>
     <button class="pl-btn" onclick="plToday()"><svg class="ui-icon ui-icon--label" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#ui-calendar"/></svg>Hoy</button>
-    <label>Fuente <select id="pl-source" onchange="plRender()"><option value="all">Todas</option><option value="obras">Obras</option><option value="gruas">Grúas</option><option value="operativa">Vista Operativa</option><option value="solicitudes">Solicitudes</option><option value="semaforos">Semáforos</option><option value="desvios">Desvíos planificados</option></select></label>
+    <label>Fuente <select id="pl-source" onchange="plRender()"><option value="all">Todas</option><option value="eventos">Eventos</option><option value="gruas">Grúas</option><option value="obras">Obras</option><option value="podas">Podas</option><option value="otras">Otras</option><option value="operativa">Vista Operativa</option><option value="solicitudes">Solicitudes</option><option value="semaforos">Semáforos</option><option value="desvios">Desvíos planificados</option></select></label>
     <label>Prioridad <select id="pl-priority" onchange="plRender()"><option value="all">Todas</option><option value="critical">Crítica</option><option value="high">Alta</option><option value="medium">Media</option><option value="info">Informativa</option></select></label>
     <label><svg class="ui-icon ui-icon--label" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#ui-search"/></svg>Buscar <input type="search" id="pl-search" oninput="plRender()" placeholder="Calle, ID, expediente, tenor..."></label>
   </div>
@@ -6058,10 +6080,10 @@ body.theme-light #view-radar .sup285-zone-summary{background:rgba(62,101,134,.07
   <div class="pl-status" id="pl-status" role="status">Esperando fuentes…</div>
   <div class="pl-columns">
     <div class="pl-worklist">
-    <section class="pl-panel"><div class="pl-section-head"><div><h3><svg class="ui-icon ui-icon--label" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#ui-calendar"/></svg>Inician en la jornada</h3><span>Obras, grúas, filmaciones, eventos y otras actividades con inicio previsto</span></div><strong id="pl-agenda-count">0</strong></div><div id="pl-agenda" class="pl-list"></div></section>
+    <section class="pl-panel"><div class="pl-section-head"><div><h3><svg class="ui-icon ui-icon--label" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#ui-calendar"/></svg>Actividades de la jornada</h3><span>Eventos vigentes y demás actividades previstas para la fecha seleccionada</span></div><strong id="pl-agenda-count">0</strong></div><div id="pl-agenda" class="pl-list"></div></section>
     <section class="pl-panel"><div class="pl-section-head"><div><h3><svg class="ui-icon ui-icon--label" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#ui-incident"/></svg>Novedades y posibles seguimientos</h3><span>Incidentes y solicitudes; todavía no son tareas asignadas</span></div><strong id="pl-news-count">0</strong></div><div id="pl-news" class="pl-list"></div></section>
     </div>
-  <section class="pl-map-panel"><div class="pl-section-head"><div><h3><svg class="ui-icon ui-icon--label" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#ui-map"/></svg>Mapa de la jornada</h3><span>Ubicaciones verificadas · Seleccioná una tarjeta para enfocarla</span></div><div class="dc23-map-head-actions"><strong id="pl-map-count">0</strong><button id="dc23-pl-focus" class="dc23-focus" type="button" aria-pressed="false" title="Ampliar el mapa de Planner (Esc para volver)"><svg class="ui-icon ui-icon--label" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#ui-expand"/></svg><span>Ampliar</span></button></div></div><div class="dc23-pl-map-stage"><div id="pl-map"></div><div class="dc23-map-legend"><span><i style="background:#ef4444"></i>Crítica</span><span><i style="background:#f97316"></i>Alta</span><span><i style="background:#38bdf8"></i>Media</span><span><i style="background:#a0a0aa"></i>Informativa</span></div></div><div class="dc23-map-base"><span id="pl-map-provider">Mapa base · sin API key</span></div><div id="pl-map-note">Los registros sin coordenadas confiables aparecen en la agenda, pero no se ubican en el mapa.</div></section>
+  <section class="pl-map-panel"><div class="pl-section-head"><div><h3><svg class="ui-icon ui-icon--label" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#ui-map"/></svg>Mapa de la jornada</h3><span>Ubicaciones verificadas · Seleccioná una tarjeta para enfocarla</span></div><div class="dc23-map-head-actions"><label class="pl-event-layer"><input type="checkbox" id="pl-event-layer" checked onchange="plRender()">Capa Eventos</label><strong id="pl-map-count">0</strong><button id="dc23-pl-focus" class="dc23-focus" type="button" aria-pressed="false" title="Ampliar el mapa de Planner (Esc para volver)"><svg class="ui-icon ui-icon--label" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#ui-expand"/></svg><span>Ampliar</span></button></div></div><div class="dc23-pl-map-stage"><div id="pl-map"></div><div class="dc23-map-legend"><span><i style="background:#ef4444"></i>Crítica</span><span><i style="background:#f97316"></i>Alta</span><span><i style="background:#38bdf8"></i>Media</span><span><i style="background:#a0a0aa"></i>Informativa</span></div></div><div class="dc23-map-base"><span id="pl-map-provider">Mapa base · sin API key</span></div><div id="pl-map-note">Los registros sin coordenadas confiables aparecen en la agenda, pero no se ubican en el mapa.</div></section>
   </div>
   <div class="pl-disclaimer">Solo consulta · No administra tareas, no guarda datos ni requiere backend. La prioridad es orientativa y explica sus criterios; no reemplaza la evaluación de sala. Las variantes QGIS son preliminares hasta su validación.</div>
 </div>
@@ -16025,7 +16047,7 @@ async function plReadObras(){
     try{
       const objs=await readObrasCSV();
       plAllObras=objs.map(r=>({
-        id:r['EXPEDIENTE']||r['RESO']||'', expediente:r['EXPEDIENTE']||'',
+        id:r['EXPEDIENTE']||r['RESO']||'', expediente:r['EXPEDIENTE']||'', resolucion:r['RESO']||'',
         estado:r['ESTADO']||'', tema:r['TEMA']||'', suceso:r['SUCESO']||'',
         calle:r['CALLE']||'', e1:r['ENTRECALLE 1']||'',e2:r['ENTRECALLE 2']||'',
         tenor:r['TENOR']||'', inicio:r['INICIO']||'', fin:r['FIN']||'',prorroga:r['PRORROGA']||'',
@@ -16089,8 +16111,81 @@ function plPriority(e){
   const level=weight>=75?'critical':weight>=48?'high':weight>=20?'medium':'info';
   return {level,reason:reasons.join(' · ')||'Sin indicadores suficientes para elevar prioridad',weight};
 }
+
+const plCategories = new Map([['EVENTO','eventos'],['OBRAS','obras'],['PODA','podas']]);
+const plAgendaOrder = ['eventos','gruas','obras','podas','otras','desvios'];
+const plPriorityLabels = {critical:'CRÍTICA',high:'ALTA',medium:'MEDIA',info:'INFORMATIVA'};
+const plPriorityOrder = Object.keys(plPriorityLabels);
+
+function plCompareAgenda(a,b){
+  return plAgendaOrder.indexOf(a.category||a.source)-plAgendaOrder.indexOf(b.category||b.source) ||
+    plPriorityOrder.indexOf(a.level)-plPriorityOrder.indexOf(b.level) ||
+    (b.weight||0)-(a.weight||0) ||
+    (a.sortTime||plTimeOf(a.time)||'99:99').localeCompare(b.sortTime||plTimeOf(b.time)||'99:99') ||
+    (a.sortDate||'').localeCompare(b.sortDate||'') ||
+    a.key.localeCompare(b.key);
+}
+
+function plEventStatus(from,to,day){
+  if(day===from)return day===to?'Comienza y finaliza en la jornada':'Comienza en la jornada';
+  return day===to?'Finaliza en la jornada':'En curso';
+}
+
+function plEventTime(value){
+  if(!/[T \t]\d{1,2}:\d{2}/.test(value||''))return '';
+  const civil=parseOperationalDate(value);
+  return civil?civil.toISOString().slice(11,16):'';
+}
+
+function plEventText(value){
+  const lines=String(value||'').split(/\r?\n/);
+  return lines.filter(line=>!/\b(?:CONTACTO|TEL[EÉ]FONO|CELULAR|WHATSAPP|CORREO|E-?MAIL|DNI|CUIL|DOMICILIO PERSONAL)\b/i.test(line))
+    .map(line=>line.replace(/\b(?:https?:\/\/|www\.)\S+/gi,'[enlace reservado]')
+      .replace(/[\w.+-]+@[\w.-]+\.[a-z]{2,}/gi,'[dato reservado]')
+      .replace(/(?:\+?\d[\d ().-]{7,}\d)/g,'[dato reservado]').trim()).filter(Boolean).join('\n');
+}
+
+function plEventObservations(value){
+  // Las observaciones son libres. Mostrar solo líneas con referencias operativas reconocibles.
+  return plEventText(value).split('\n').filter(line=>
+    /\b(?:HORARIO|HORA|HORAS|HS|CORTE|CALZADA|VEREDA|CARRIL|MONTAJE|DESMONTAJE|VALLADO|INGRESO|EGRESO|ACCESO|OCUPACION|SEÑALIZACION|SENALIZACION|AFECTACION|CIRCULACION)\b|\b\d{1,2}:\d{2}\b/.test(plNorm(line))
+  ).join('\n');
+}
+
+function plEventApplicant(value){
+  const text=plEventText(value);
+  const name=plNorm(text);
+  const organization=/^(?:ASOCIACION|FUNDACION|MINISTERIO|SECRETARIA|SUBSECRETARIA|DIRECCION|GOBIERNO|MUNICIPALIDAD|COMUNA|COOPERATIVA|UNIVERSIDAD|CLUB|CONSORCIO|GCBA)\b/;
+  const legalSuffix=/\s(?:S\. ?A\.?|S\. ?R\. ?L\.?|S\. ?A\. ?S\.?|SRL|SAS)$/;
+  return organization.test(name)||legalSuffix.test(name)?text:'';
+}
+
+function plEventGroupKey(o,frontKey){
+  const file=plNorm(o.expediente);
+  const title=plNorm(o.suceso);
+  const missing=/^(?:[-–—]*|S\/D|N\/D|NO|SIN DATO|SIN EXPEDIENTE|0)$/;
+  return !missing.test(file)&&!missing.test(title)
+    ? 'evento|'+JSON.stringify([file,plNorm(o.tema),title])
+    : frontKey;
+}
+
+function plGroupEventFronts(agenda){
+  const groups=new Map();
+  const cards=[];
+  for(const row of agenda){
+    if(row.category!=='eventos'){cards.push(row);continue;}
+    const card=groups.get(row.groupKey);
+    if(card){card.fronts.push(row);continue;}
+    const event={...row,key:row.groupKey,fronts:[row]};
+    groups.set(row.groupKey,event);
+    cards.push(event);
+  }
+  return cards;
+}
+
 function plEvents(date){
   const agenda=[], novedades=[];
+  let invalidEvents=0;
   const key=(source,id,ref,from)=>`${source}|${id||plNorm(ref)}|${from||''}`;
   const add=(arr,e)=>arr.push(e);
   const coords=o=>!o?._geoUnverified && isInsideCABA(Number(o?.lat),Number(o?.lng)) ? [Number(o.lat),Number(o.lng)] : null;
@@ -16103,20 +16198,57 @@ function plEvents(date){
     if(obra.calle&&obra.entrecalle1)plVerifiedWorksByStreet.set(place,ll);
   }
   (plAllObras||[]).forEach((o,i)=>{
-    const a=plDateKey(o.inicio), end=plDateKey(o.prorroga)?o.prorroga:o.fin;
-    if(!a||a!==date)return; // Prioridad absoluta: inicio programado en la jornada seleccionada
-    if(/RECHAZ|CANCEL|ANUL|BAJA/.test(plNorm(o.estado)))return;
+    const category=plCategories.get(plNorm(o.tema))||'otras';
+    const a=plDateKey(o.inicio);
+    const isEvent=category==='eventos';
+    // El Consolidado todavía no permite confirmar que una prórroga corresponda a un Evento.
+    const end=!isEvent&&plDateKey(o.prorroga)?o.prorroga:o.fin;
+    const to=plDateKey(end);
+    if(isEvent){
+      if(plNorm(o.estado)==='ANULADO')return;
+      if(!a||!to||a>to){invalidEvents++;return;}
+      if(date<a||date>to)return;
+    }else if(!a||a!==date||/RECHAZ|CANCEL|ANUL|BAJA/.test(plNorm(o.estado)))return;
     const addr=[o.calle,o.e1,o.e2].filter(Boolean).join(' · ');
     const front=JSON.stringify([o.expediente||i,...[o.calle,o.e1,o.e2].map(plNorm)]);
-    add(agenda,{geoStreet:o.calle,geoCross:o.e1,geoOther:o.e2,key:key('obras',front,addr,a),source:'obras',type:plWorkType(o),time:plTimeOf(o.inicio)||'Inicio hoy · Sin horario',title:addr||o.suceso||'Obra programada',desc:[o.tenor,o.tema,o.suceso].filter(Boolean).join(' · '),ref:o.expediente?'Expediente: '+o.expediente:'Sin expediente',sub:`Inicio previsto: ${o.inicio} · Fin/prórroga: ${end||'Sin dato'}`, tenor:o.tenor, estado:o.estado, location:addr, coords:coords(o)||(
-      o.calle&&o.e1?plVerifiedWorksByStreet.get(plNorm(o.calle+'|'+o.e1)):null
-    )||null,isNewToday:true});
+    const row={
+      geoStreet:o.calle,geoCross:o.e1,geoOther:o.e2,key:key('obras',front,addr,a),source:'obras',category,
+      type:plWorkType(o),time:plTimeOf(o.inicio)||'Inicio hoy · Sin horario',title:addr||o.suceso||'Obra programada',
+      desc:[o.tenor,o.tema,o.suceso].filter(Boolean).join(' · '),ref:o.expediente?'Expediente: '+o.expediente:'Sin expediente',
+      sub:`Inicio previsto: ${o.inicio} · Fin/prórroga: ${end||'Sin dato'}`,tenor:o.tenor,estado:o.estado,location:addr,
+      coords:coords(o)||(o.calle&&o.e1?plVerifiedWorksByStreet.get(plNorm(o.calle+'|'+o.e1)):null)||null,
+      sortDate:a,isNewToday:a===date
+    };
+    if(isEvent){
+      // La clave técnica conserva cada variante del permiso o frente.
+      row.key='frente-evento|'+JSON.stringify([
+        o.expediente,o.tema,o.suceso,o.calle,o.e1,o.e2,o.inicio,o.fin,o.prorroga,o.tenor,o.estado,o.resolucion,o.solicitante,o.observaciones
+      ].map(value=>String(value||'').trim().normalize('NFC')));
+      row.groupKey=plEventGroupKey(o,row.key);
+      const eventTitle=plEventText(o.suceso);
+      row.eventTitle=eventTitle&&/[\p{L}\p{N}]/u.test(eventTitle)?eventTitle:'Evento';
+      row.eventLocation=plEventText(addr);
+      row.dayStatus=plEventStatus(a,to,date);
+      row.from=a;
+      row.to=to;
+      row.startTime=plEventTime(o.inicio);
+      row.endTime=plEventTime(end);
+      row.sortTime=date===a?row.startTime:date===to?row.endTime:'';
+      row.time=row.sortTime;
+      row.sortDate=date===to?to:a;
+      row.expediente=o.expediente;
+      row.resolucion=o.resolucion;
+      row.solicitante=plEventApplicant(o.solicitante);
+      row.observaciones=plEventObservations(o.observaciones);
+      row.prorroga=o.prorroga;
+    }
+    add(agenda,row);
   });
   (typeof allGruas!=='undefined'?allGruas:[]).forEach((g,i)=>{
     const day=plDateKey(g.dia);
     if(day!==date||/ANUL|CANCEL|RECHAZ|FINALIZ|CONCLUID|RESUELT|BAJA/.test(plNorm(g.estado)))return;
     const addr=[g.calle,g.altura,g.entrecalle1].filter(Boolean).join(' · ');
-    add(agenda,{geoStreet:g.calle,geoCross:g.altura||g.entrecalle1,geoOther:g.entrecalle2,key:key('gruas',g.exp||g.reso||g._idx,addr,day),source:'gruas',type:'Grúa',time:g.inicio||'Inicio hoy · Sin horario',title:addr||'Trabajo programado con grúa',desc:[g.tipoTrabajo,g.tenor,g.empresa].filter(Boolean).join(' · '),ref:g.exp?'Expediente: '+g.exp:'Registro de grúas',sub:g.fin?'Finalización prevista: '+g.fin:'', tenor:g.tenor, estado:g.estado, location:addr, coords:coords(g),isNewToday:true});
+    add(agenda,{geoStreet:g.calle,geoCross:g.altura||g.entrecalle1,geoOther:g.entrecalle2,key:key('gruas',g.exp||g.reso||g._idx,addr,day),source:'gruas',type:'Grúa',time:g.inicio||'Inicio hoy · Sin horario',title:addr||'Trabajo programado con grúa',sortDate:day,desc:[g.tipoTrabajo,g.tenor,g.empresa].filter(Boolean).join(' · '),ref:g.exp?'Expediente: '+g.exp:'Registro de grúas',sub:g.fin?'Finalización prevista: '+g.fin:'', tenor:g.tenor, estado:g.estado, location:addr, coords:coords(g),isNewToday:true});
   });
   (typeof allSucesos!=='undefined'?allSucesos:[]).concat(typeof allCongestiones!=='undefined'?allCongestiones:[]).forEach((s,i)=>{
     if(plDateKey(s.fecha)!==date)return;
@@ -16147,7 +16279,8 @@ function plEvents(date){
   agenda.concat(novedades).forEach(e=>{
     if(!e.coords){
       const calle=String(e.geoStreet||'').trim();
-      const cruce=String(e.geoCross||'').trim();
+      let cruce=String(e.geoCross||'').trim();
+      if(e.category==='eventos'&&(!cruce||cruce==='-'))cruce=String(e.geoOther||'').trim();
       const q=obGeoQuery({calle,entrecalle1:cruce==='-'?'':cruce});
       const geo=geoQuery(q.c1,q.c2);
       if(geo.a && geo.precise){
@@ -16159,13 +16292,11 @@ function plEvents(date){
     }
     Object.assign(e,plPriority(e));
   });
-  // Las actividades que arrancan hoy siempre arriba, después mayor impacto,
-  // y en igualdad de prioridad orden de inicio. Las novedades van aparte.
-  agenda.sort((a,b)=>(Number(b.isNewToday)-Number(a.isNewToday))||(b.weight-a.weight)||((plTimeOf(a.time)||'99:99').localeCompare(plTimeOf(b.time)||'99:99')));
+  agenda.sort(plCompareAgenda);
   novedades.sort((a,b)=>(b.weight-a.weight));
   // Deduplicar solo identificadores estables dentro de la misma fuente; jamás entre fuentes.
   function unique(items){const seen=new Set();return items.filter(x=>{if(seen.has(x.key))return false;seen.add(x.key);return true;});}
-  return {agenda:unique(agenda),novedades:unique(novedades)};
+  return {agenda:plGroupEventFronts(unique(agenda)),novedades:unique(novedades),invalidEvents};
 }
 
 function plGeoContext(){
@@ -16262,6 +16393,101 @@ function plSourceStatus(name, read, count, jornada, maxAgeMinutes=Infinity) {
   return name+': '+(stale?'desactualizada':count?'lectura vigente':'válida sin registros')+reference;
 }
 
+
+let plRenderedAgenda=[];
+let plAgendaMarkup='';
+
+function plShowEvents(){
+  return document.getElementById('pl-event-layer')?.checked!==false;
+}
+
+function plActivityLabel(e){
+  const labels={eventos:'Evento',obras:'Obra',podas:'Poda',otras:'Otra actividad'};
+  return labels[e.category]||e.type;
+}
+
+function plEventPeriod(front){
+  const date=key=>key.split('-').reverse().join('/');
+  const from=date(front.from)+(front.startTime?' '+front.startTime:'');
+  const to=date(front.to)+(front.endTime?' '+front.endTime:'');
+  return 'Inicio '+from+' · Fin '+to;
+}
+
+function plEventDetail(label,value){
+  return value?'<p><b class="pl-event-detail-label">'+label+'</b> '+plEsc(value)+'</p>':'';
+}
+
+function plEventPopup(entry){
+  const details=entry.fronts.map(front=>'<div class="pl-event-front">'+
+    plEventDetail('Ubicación',front.eventLocation)+plEventDetail('Jornada',front.dayStatus)+
+    plEventDetail('Vigencia',plEventPeriod(front))+plEventDetail('Tenor informado',front.tenor)+
+    plEventDetail('Expediente',front.expediente)+plEventDetail('Resolución',front.resolucion)+'</div>').join('');
+  return '<div class="pl-event-popup"><b>Evento · '+plEsc(entry.eventTitle)+'</b><div>'+
+    plEsc(plPriorityLabels[entry.level]+' · '+entry.reason)+'</div>'+details+'</div>';
+}
+
+function plEventMapEntries(cards){
+  const entries=[];
+  for(const card of cards){
+    if(!card.fronts){entries.push(card);continue;}
+    const locations=new Map();
+    for(const front of card.fronts){
+      if(!front.coords){entries.push(front);continue;}
+      front.mapKey=JSON.stringify([card.key,front.coords]);
+      const point=locations.get(front.mapKey);
+      if(point)point.fronts.push(front);
+      else locations.set(front.mapKey,{...front,fronts:[front]});
+    }
+    entries.push(...locations.values());
+  }
+  return entries;
+}
+
+function plFocusEvent(cardIndex,frontIndex){
+  const front=plRenderedAgenda[cardIndex]?.fronts?.[frontIndex];
+  const entry=front&&plMapMarkers.get(front.mapKey);
+  if(!entry||!plEventMapShown)return;
+  plFocus(...front.coords);
+  entry.marker.openPopup();
+}
+
+function plEventCard(card,index,open){
+  const fronts=card.fronts;
+  const badge=new Set(fronts.map(front=>front.dayStatus)).size===1?card.dayStatus:'Estados por frente';
+  const location=fronts.length===1?(card.eventLocation||'Sin dirección'):(fronts.length+' frentes');
+  const mapped=fronts.filter(front=>front.coords).length;
+  const mapStatus=fronts.length===1?(mapped?'Mapeado':'Ubicación no verificada'):mapped+' de '+fronts.length+' frentes ubicados';
+  const show=plShowEvents();
+  const locate=(front,frontIndex)=>front.coords&&show
+    ? '<button class="pl-btn" type="button" onclick="plFocusEvent('+index+','+frontIndex+')">'+uiIcon('pin',true)+'Ubicar en el mapa</button>' : '';
+  const details=fronts.map((front,i)=>{
+    const heading=fronts.length>1?'<b>Frente '+(i+1)+' · '+plEsc(front.eventLocation||'Sin dirección')+'</b>':'';
+    return '<div class="pl-event-front">'+heading+
+      (fronts.length>1?plEventDetail('Jornada',front.dayStatus)+plEventDetail('Vigencia',plEventPeriod(front)):'')+
+      plEventDetail('Criticidad',plPriorityLabels[front.level]+' · '+front.reason)+
+      plEventDetail('Expediente',front.expediente)+plEventDetail('Resolución',front.resolucion)+
+      plEventDetail('Solicitante',front.solicitante)+plEventDetail('Estado administrativo',front.estado)+
+      plEventDetail('Tenor informado',front.tenor)+plEventDetail('Observaciones operativas',front.observaciones)+
+      plEventDetail('Prórroga informada (sin aplicar)',/^(?:[-–—]*|NO|NO APLICA|SIN PRORROGA|S\/D|N\/D)$/.test(plNorm(front.prorroga))
+        ? '' : plDateKey(front.prorroga)?front.prorroga:plEventText(front.prorroga))+
+      (fronts.length>1?'<div class="pl-event-location">'+(front.coords?'Mapeado':'Ubicación no verificada')+locate(front,i)+'</div>':'')+'</div>';
+  }).join('');
+  const period=fronts.length===1?'<p class="pl-ref">'+plEsc(plEventPeriod(card))+'</p>':'';
+  return '<article class="pl-item programada pl-event"><div class="pl-item-top"><span class="pl-tag">'+uiIcon('calendar',true)+
+    'Evento</span><span class="pl-time">'+plEsc(badge)+'</span></div>'+
+    '<div class="pl-priority '+card.level+'">'+uiIcon('dot',true)+plEsc(plPriorityLabels[card.level]+' · '+card.reason)+'</div>'+
+    '<h4>'+plEsc(card.eventTitle)+'</h4><p>'+plEsc(location)+'</p>'+period+
+    '<div class="pl-event-location"><span class="pl-ref">'+mapStatus+'</span>'+(fronts.length===1?locate(card,0):'')+'</div>'+
+    '<details class="pl-event-details" data-pl-event-index="'+index+'"'+(open?' open':'')+'><summary>Ver detalle</summary>'+details+'</details></article>';
+}
+
+function plActivitySearch(e,query){
+  const fields=e.fronts?e.fronts.flatMap(front=>[
+    front.eventTitle,front.eventLocation,front.expediente,front.resolucion,front.tenor,front.dayStatus
+  ]):[e.title,e.desc,e.ref,e.sub];
+  return plNorm(fields.join(' ')).includes(query);
+}
+
 function plRender(){
   if(!plActive())return;
   plPrepareGeocode();
@@ -16270,29 +16496,40 @@ function plRender(){
   const query=plNorm(document.getElementById('pl-search').value);
   const priority=document.getElementById('pl-priority').value;
   const events=date?plEvents(date):{agenda:[],novedades:[]};
-  const filter=arr=>arr.filter(e=>(source==='all'||e.source===source)&&(priority==='all'||e.level===priority)&&(!query||plNorm([e.title,e.desc,e.ref,e.sub].join(' ')).includes(query)));
+  const filter=arr=>arr.filter(e=>(source==='all'||(e.category||e.source)===source)&&
+    (priority==='all'||e.level===priority)&&(!query||plActivitySearch(e,query)));
   const agenda=filter(events.agenda),news=filter(events.novedades);
   document.getElementById('pl-agenda-count').textContent=String(agenda.length);
   document.getElementById('pl-news-count').textContent=String(news.length);
-  const cards=[['Programados',agenda.length],['Novedades',news.length],['Críticos',agenda.concat(news).filter(e=>e.level==='critical').length],['Alta prioridad',agenda.concat(news).filter(e=>e.level==='high').length]];
+  const cards=[['Actividades',agenda.length],['Novedades',news.length],['Críticos',agenda.concat(news).filter(e=>e.level==='critical').length],['Alta prioridad',agenda.concat(news).filter(e=>e.level==='high').length]];
   document.getElementById('pl-summary').innerHTML=cards.map(([label,n])=>`<div class="pl-stat"><span>${plEsc(label)}</span><b>${n}</b></div>`).join('');
   const sourceIcons={obras:'barrier',gruas:'tow',operativa:'incident',solicitudes:'clipboard',semaforos:'signal',desvios:'detour'};
-  const html=(arr,cls)=>arr.length?arr.map(e=>`<article class="pl-item ${cls}" ${e.coords?'onclick="plFocus('+plEsc(e.coords[0])+','+plEsc(e.coords[1])+')" style="cursor:pointer"':''}>
-    <div class="pl-item-top"><span class="pl-tag">${uiIcon(sourceIcons[e.source]||'calendar',true)}${plEsc(e.type)}</span><span class="pl-time">${plEsc(e.time)}</span></div>
+  const agendaList=document.getElementById('pl-agenda');
+  const expanded=new Set(Array.from(agendaList.querySelectorAll?.('details[data-pl-event-index][open]')||[],
+    node=>plRenderedAgenda[Number(node.dataset.plEventIndex)]?.key));
+  const visible=agenda.concat(news);
+  const mapEntries=plEventMapEntries(visible);
+  plRenderedAgenda=agenda;
+  const html=(arr,cls)=>arr.length?arr.map((e,i)=>e.fronts?plEventCard(e,i,expanded.has(e.key)):`<article class="pl-item ${cls}" ${e.coords?'onclick="plFocus('+plEsc(e.coords[0])+','+plEsc(e.coords[1])+')" style="cursor:pointer"':''}>
+    <div class="pl-item-top"><span class="pl-tag">${uiIcon(sourceIcons[e.source]||'calendar',true)}${plEsc(plActivityLabel(e))}</span><span class="pl-time">${plEsc(e.time)}</span></div>
     <div class="pl-priority ${e.level}">${uiIcon('dot',true)}${{critical:'CRÍTICA',high:'ALTA',medium:'MEDIA',info:'INFORMATIVA'}[e.level]} · ${plEsc(e.reason)}</div>
     <h4>${plEsc(e.title)}</h4><p>${plEsc(e.desc)}</p>
     <p class="pl-ref">${plEsc(e.ref)} · ${e.coords?uiIcon('pin',true)+'Mapeado':'Ubicación no verificada'}</p>
     ${e.sub?`<p class="pl-ref">${plEsc(e.sub)}</p>`:''}</article>`).join(''):'<div class="pl-empty">No se encontraron registros para esta fecha y filtros.<br>Esto no garantiza que no existan actuaciones pendientes.</div>';
-  document.getElementById('pl-agenda').innerHTML=html(agenda,'programada');
+  const agendaHTML=html(agenda,'programada');
+  if(plAgendaMarkup!==agendaHTML){
+    agendaList.innerHTML=agendaHTML;
+    plAgendaMarkup=agendaHTML;
+  }
   document.getElementById('pl-news').innerHTML=html(news,'novedad');
-  const visible=agenda.concat(news);
-  plMapRender(visible);
-  plGeocodeVisible(visible);
+  plMapRender(mapEntries);
+  plGeocodeVisible(visible.flatMap(card=>card.fronts||[card]));
   const status=document.getElementById('pl-status');
   const jornada = civilDay(buenosAiresCivil());
   const totalOp=allSucesos.length+allCongestiones.length+allSemaforos.length;
   const sourceStatus=[
-    plSourceStatus('Obras',{lastSuccess:plObrasLastSuccess,failed:plObrasError,loading:!!plObrasPromise},plAllObras?.length,jornada),
+    plSourceStatus('Consolidado de Obras',{lastSuccess:plObrasLastSuccess,failed:plObrasError,loading:!!plObrasPromise},plAllObras?.length,jornada)+
+      (events.invalidEvents?' · Eventos con fechas a revisar: '+events.invalidEvents:''),
     plSourceStatus('Operativa y Semáforos',{lastSuccess:dqLastSuccess,failed:dqDataError,loading:!!operativaLoadPromise},dqLastSuccess?totalOp:null,jornada,10),
     plSourceStatus('Grúas',radarAuxReads['Grúas'],radarAuxReads['Grúas'].lastSuccess?allGruas.length:null,jornada),
     plSourceStatus('Solicitudes',radarAuxReads.Solicitudes,radarAuxReads.Solicitudes.lastSuccess?allColectivos.length:null,jornada),
